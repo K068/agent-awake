@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_BIN="${HOME}/.local/bin/agent-awake"
+LAUNCH_AGENT="${HOME}/Library/LaunchAgents/com.local.agent-awake-reset.plist"
+WITH_SUDOERS=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --with-sudoers) WITH_SUDOERS=1 ;;
+    -h|--help)
+      cat <<EOF
+Usage: ./install.sh [--with-sudoers]
+
+Installs agent-awake to ~/.local/bin/agent-awake, configures lifecycle hooks for
+Codex, Claude Code, and Antigravity (preserving existing settings), and installs
+the login reset LaunchAgent.
+
+Options:
+  --with-sudoers   Also configure /etc/sudoers.d/agent-awake for lid-closed sleep
+                   control (prompts for your macOS password once).
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+echo "==> Installing binary to ${INSTALL_BIN}"
+mkdir -p "${HOME}/.local/bin"
+cp "${SCRIPT_DIR}/agent-awake" "${INSTALL_BIN}"
+chmod +x "${INSTALL_BIN}"
+
+echo "==> Configuring agent hooks (preserving existing settings)"
+python3 - "${INSTALL_BIN}" <<'PY'
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+bin_path = sys.argv[1]
+home = Path.home()
+
+
+def load_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def has_agent_awake(group: dict) -> bool:
+    for h in group.get("hooks", []):
+        if isinstance(h, dict) and "agent-awake" in str(h.get("command", "")):
+            return True
+    return False
+
+
+def merge_matcher_hooks(root: dict, events: dict[str, list[dict]]) -> dict:
+    hooks = root.setdefault("hooks", {})
+    for event_name, new_groups in events.items():
+        existing = [g for g in hooks.get(event_name, []) if not has_agent_awake(g)]
+        hooks[event_name] = existing + new_groups
+    return root
+
+
+# 1. Codex (~/.codex/hooks.json)
+codex_dir = home / ".codex"
+if codex_dir.exists():
+    codex_hooks_path = codex_dir / "hooks.json"
+    codex_cfg = load_json(codex_hooks_path)
+    merge_matcher_hooks(
+        codex_cfg,
+        {
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": f"{bin_path} start codex", "timeout": 5}]}],
+            "PostToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": f"{bin_path} touch codex", "timeout": 5}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": f"{bin_path} stop codex", "timeout": 5}]}],
+            "Interrupt": [{"hooks": [{"type": "command", "command": f"{bin_path} stop codex", "timeout": 2}]}],
+            "SessionEnd": [{"hooks": [{"type": "command", "command": f"{bin_path} stop codex", "timeout": 2}]}],
+        },
+    )
+    save_json(codex_hooks_path, codex_cfg)
+    print(f"  [OK] Codex hooks -> {codex_hooks_path}")
+else:
+    print("  [SKIP] Codex (~/.codex not found)")
+
+# 2. Claude Code (~/.claude/settings.json)
+claude_dir = home / ".claude"
+if claude_dir.exists():
+    claude_cfg_path = claude_dir / "settings.json"
+    claude_cfg = load_json(claude_cfg_path)
+    merge_matcher_hooks(
+        claude_cfg,
+        {
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": f"{bin_path} start claude", "timeout": 5}]}],
+            "PostToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": f"{bin_path} touch claude", "timeout": 5}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": f"{bin_path} stop claude", "timeout": 5}]}],
+            "Interrupt": [{"hooks": [{"type": "command", "command": f"{bin_path} stop claude", "timeout": 3}]}],
+            "StopFailure": [{"hooks": [{"type": "command", "command": f"{bin_path} stop claude", "timeout": 3}]}],
+            "SessionEnd": [{"hooks": [{"type": "command", "command": f"{bin_path} stop claude", "timeout": 3}]}],
+        },
+    )
+    save_json(claude_cfg_path, claude_cfg)
+    print(f"  [OK] Claude Code hooks -> {claude_cfg_path}")
+else:
+    print("  [SKIP] Claude Code (~/.claude not found)")
+
+# 3. Antigravity (~/.gemini/config/hooks.json)
+agy_dir = home / ".gemini" / "config"
+if agy_dir.exists() or (home / ".gemini").exists():
+    agy_hooks_path = agy_dir / "hooks.json"
+    agy_cfg = load_json(agy_hooks_path)
+    agy_cfg["agent-awake"] = {
+        "PreInvocation": [{"type": "command", "command": f"{bin_path} start antigravity", "timeout": 5}],
+        "Stop": [{"type": "command", "command": f"{bin_path} stop antigravity", "timeout": 5}],
+    }
+    save_json(agy_hooks_path, agy_cfg)
+    print(f"  [OK] Antigravity hooks -> {agy_hooks_path}")
+else:
+    print("  [SKIP] Antigravity (~/.gemini not found)")
+PY
+
+echo "==> Installing login reset LaunchAgent to ${LAUNCH_AGENT}"
+mkdir -p "${HOME}/Library/LaunchAgents"
+cat > "${LAUNCH_AGENT}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.agent-awake-reset</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${INSTALL_BIN}</string>
+        <string>reset</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+EOF
+plutil -lint "${LAUNCH_AGENT}" > /dev/null
+
+SUDO_USER_NAME="$(id -un)"
+SUDO_RULE="${SUDO_USER_NAME} ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+
+if [[ "${WITH_SUDOERS}" -eq 1 ]]; then
+  echo "==> Configuring /etc/sudoers.d/agent-awake (password required once)"
+  printf '%s\n' "${SUDO_RULE}" | sudo tee /etc/sudoers.d/agent-awake > /dev/null
+  sudo chmod 0440 /etc/sudoers.d/agent-awake
+  sudo visudo -cf /etc/sudoers.d/agent-awake
+  echo "  [OK] Lid-closed sleep control enabled!"
+else
+  echo ""
+  echo "Done! Open-lid keep-awake is active now."
+  echo "To also enable LID-CLOSED keep-awake, run this one-time sudoers command:"
+  echo ""
+  echo "  printf '${SUDO_RULE}\\n' | sudo tee /etc/sudoers.d/agent-awake > /dev/null && sudo chmod 0440 /etc/sudoers.d/agent-awake && sudo visudo -cf /etc/sudoers.d/agent-awake"
+  echo ""
+fi
+
+echo "Verify anytime with: ${INSTALL_BIN} status"

@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""
+agent-awake: Keep macOS awake (including lid-closed) ONLY while an AI coding agent
+(Codex, Claude Code, Antigravity) is actively running a turn, and automatically
+restore sleep (and put an already-closed lid to sleep) when all active turns finish.
+
+Safety & reliability features:
+- Reference-counted per agent session (parallel agents wait until ALL finish).
+- Handles normal Stop, manual Interrupt (Esc / Ctrl+C / Stop button), StopFailure,
+  and SessionEnd across Codex, Claude Code, and Antigravity.
+- Closed-lid sleep trigger: since `pmset -a disablesleep 0` alone does not sleep
+  an already-closed MacBook, inspects `AppleClamshellState` and
+  `AppleClamshellCausesSleep` and invokes `pmset sleepnow` after a short grace
+  period (never sleeps if lid is open or external-display clamshell mode is active).
+- Heartbeat (`touch` via PostToolUse / PreInvocation): supports multi-hour /goal
+  runs while keeping crash/stuck timeout tight (default 30m).
+- Host PID liveness check: reaps crashed/force-quit agent sessions within 30s.
+- Verified PID killing: checks process cmdline before SIGTERM to avoid PID reuse bugs.
+- Battery floor failsafe: <= 20% on Battery Power forces immediate sleep recovery.
+- Zero background processes when idle.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path(
+    os.environ.get("AGENT_AWAKE_STATE_DIR", str(Path.home() / ".local" / "state" / "agent-awake"))
+)
+ACTIVE_DIR = STATE_DIR / "active"
+LOCK_FILE = STATE_DIR / "lock"
+CAFFEINATE_PID = STATE_DIR / "caffeinate.pid"
+WATCHDOG_PID = STATE_DIR / "watchdog.pid"
+SLEEP_TIMER_PID = STATE_DIR / "sleep_timer.pid"
+
+# 30 minutes without any tool call / model invocation heartbeat
+TIMEOUT_SEC = int(os.environ.get("AGENT_AWAKE_TIMEOUT_SEC", "1800"))
+# Battery failsafe threshold (%) when unplugged
+MIN_BATT = int(os.environ.get("AGENT_AWAKE_MIN_BATT", "20"))
+# Grace period (seconds) before sleeping an already-closed lid after all turns finish
+SLEEP_GRACE_SEC = int(os.environ.get("AGENT_AWAKE_SLEEP_GRACE_SEC", "20"))
+WATCHDOG_INTERVAL = int(os.environ.get("AGENT_AWAKE_WATCHDOG_INTERVAL", "30"))
+
+# Only match long-lived host agent processes (never transient shells or helper node scripts)
+HOST_HINTS = {
+    "codex": ("codex", "chatgpt"),
+    "claude": ("claude",),
+    "antigravity": ("language_server", "antigravity", "agy"),
+}
+
+
+def ensure_dirs() -> None:
+    ACTIVE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def read_hook_stdin() -> dict:
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        raw = sys.stdin.read()
+        if not raw or not raw.strip():
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def extract_session_id(payload: dict) -> tuple[str, bool]:
+    """Returns (session_id, has_explicit_id)."""
+    for key in ("conversationId", "session_id", "thread_id", "sessionId", "turn_id"):
+        val = payload.get(key)
+        if val:
+            cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(val))[:64]
+            if cleaned:
+                return cleaned, True
+    return "default", False
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def get_proc_info(pid: int) -> tuple[int, str] | None:
+    """Returns (ppid, full_cmdline) for pid, safe even when executable path has spaces."""
+    try:
+        out = subprocess.check_output(
+            ["/bin/ps", "-p", str(pid), "-o", "ppid=,command="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        if not out:
+            return None
+        parts = out.split(None, 1)
+        if len(parts) < 2:
+            return None
+        return int(parts[0]), parts[1]
+    except Exception:
+        return None
+
+
+def find_host_process(agent: str) -> tuple[int | None, str | None]:
+    """Walk up ancestors to find the long-lived host agent process and matched hint."""
+    hints = HOST_HINTS.get(agent, ())
+    if not hints:
+        return None, None
+    pid = os.getppid()
+    visited: set[int] = set()
+    for _ in range(12):
+        if pid <= 1 or pid in visited:
+            break
+        visited.add(pid)
+        info = get_proc_info(pid)
+        if not info:
+            break
+        ppid, cmdline = info
+        low = cmdline.lower()
+        if "agent-awake" not in low:
+            for hint in hints:
+                if hint in low:
+                    return pid, hint
+        pid = ppid
+    return None, None
+
+
+def pid_matches(pid: int, expected_substr: str) -> bool:
+    if not pid_alive(pid):
+        return False
+    info = get_proc_info(pid)
+    if not info:
+        return False
+    _, cmdline = info
+    return expected_substr.lower() in cmdline.lower()
+
+
+def read_verified_pid(path: Path, expected_substr: str) -> int | None:
+    try:
+        pid = int(path.read_text().strip())
+        if pid_matches(pid, expected_substr):
+            return pid
+        path.unlink(missing_ok=True)
+        return None
+    except Exception:
+        return None
+
+
+def kill_verified_pid(path: Path, expected_substr: str) -> None:
+    pid = read_verified_pid(path, expected_substr)
+    if pid is not None and pid != os.getpid():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def set_disablesleep(value: int) -> bool:
+    if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
+        return True
+    try:
+        res = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/pmset", "-a", "disablesleep", str(value)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def has_lid_sudoers() -> bool:
+    """Non-mutating check whether passwordless sudo for pmset disablesleep works."""
+    try:
+        res = subprocess.run(
+            ["/usr/bin/sudo", "-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "0"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def get_clamshell_state() -> tuple[bool, bool]:
+    """Returns (lid_closed, clamshell_causes_sleep)."""
+    try:
+        out = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "4"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        lid_closed = '"AppleClamshellState" = Yes' in out
+        causes_sleep = '"AppleClamshellCausesSleep" = Yes' in out
+        return lid_closed, causes_sleep
+    except Exception:
+        return False, False
+
+
+def trigger_sleep_now() -> None:
+    if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
+        return
+    try:
+        subprocess.run(
+            ["/usr/bin/pmset", "sleepnow"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except Exception:
+        pass
+
+
+def start_caffeinate() -> None:
+    if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
+        return
+    if read_verified_pid(CAFFEINATE_PID, "caffeinate") is not None:
+        return
+    try:
+        proc = subprocess.Popen(
+            ["/usr/bin/caffeinate", "-i"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        CAFFEINATE_PID.write_text(str(proc.pid))
+    except Exception:
+        pass
+
+
+def start_watchdog() -> None:
+    if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
+        return
+    if read_verified_pid(WATCHDOG_PID, "agent-awake") is not None:
+        return
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_watchdog"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        WATCHDOG_PID.write_text(str(proc.pid))
+    except Exception:
+        pass
+
+
+def cancel_sleep_timer() -> None:
+    kill_verified_pid(SLEEP_TIMER_PID, "agent-awake")
+
+
+def schedule_closed_lid_sleep() -> None:
+    if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
+        return
+    lid_closed, causes_sleep = get_clamshell_state()
+    if not (lid_closed and causes_sleep):
+        return
+    if read_verified_pid(SLEEP_TIMER_PID, "agent-awake") is not None:
+        return
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_sleep_if_closed"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        SLEEP_TIMER_PID.write_text(str(proc.pid))
+    except Exception:
+        pass
+
+
+def enable_awake() -> None:
+    cancel_sleep_timer()
+    start_caffeinate()
+    set_disablesleep(1)
+    start_watchdog()
+
+
+def disable_awake(
+    stop_watchdog: bool = True,
+    sleep_if_closed: bool = False,
+    immediate_sleep: bool = False,
+) -> None:
+    set_disablesleep(0)
+    kill_verified_pid(CAFFEINATE_PID, "caffeinate")
+    if stop_watchdog:
+        kill_verified_pid(WATCHDOG_PID, "agent-awake")
+    if sleep_if_closed:
+        if immediate_sleep:
+            lid_closed, causes_sleep = get_clamshell_state()
+            if lid_closed and causes_sleep:
+                trigger_sleep_now()
+        else:
+            schedule_closed_lid_sleep()
+
+
+def prune_stale_sessions(now: float) -> list[Path]:
+    remaining: list[Path] = []
+    for f in ACTIVE_DIR.glob("*.json"):
+        try:
+            data = json.loads(f.read_text())
+            updated = float(data.get("updated_at", data.get("started_at", 0)))
+            if now - updated > TIMEOUT_SEC:
+                f.unlink(missing_ok=True)
+                continue
+            host_pid = data.get("host_pid")
+            host_hint = data.get("host_hint") or data.get("host_comm")
+            if isinstance(host_pid, int) and host_hint:
+                if not pid_matches(host_pid, str(host_hint)):
+                    f.unlink(missing_ok=True)
+                    continue
+            remaining.append(f)
+        except Exception:
+            f.unlink(missing_ok=True)
+    return remaining
+
+
+def get_battery_info() -> tuple[bool, int | None]:
+    """Returns (on_battery, percent)."""
+    try:
+        out = subprocess.check_output(["/usr/bin/pmset", "-g", "batt"], text=True, timeout=2)
+        on_battery = "Battery Power" in out
+        m = re.search(r"(\d+)%", out)
+        pct = int(m.group(1)) if m else None
+        return on_battery, pct
+    except Exception:
+        return False, None
+
+
+def get_sleep_disabled() -> str:
+    try:
+        out = subprocess.check_output(["/usr/bin/pmset", "-g"], text=True, timeout=2)
+        for line in out.splitlines():
+            if "SleepDisabled" in line:
+                return line.strip().split()[-1]
+    except Exception:
+        pass
+    return "unknown"
+
+
+def with_lock(fn):
+    ensure_dirs()
+    with LOCK_FILE.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def cmd_start(agent: str) -> None:
+    payload = read_hook_stdin()
+    sid, _ = extract_session_id(payload)
+    host_pid, host_hint = find_host_process(agent)
+
+    def _run():
+        on_batt, pct = get_battery_info()
+        if on_batt and pct is not None and pct <= MIN_BATT:
+            return
+        now = time.time()
+        prune_stale_sessions(now)
+        session_file = ACTIVE_DIR / f"{agent}-{sid}.json"
+        started_at = now
+        saved_pid, saved_hint = host_pid, host_hint
+        if session_file.exists():
+            try:
+                old = json.loads(session_file.read_text())
+                started_at = float(old.get("started_at", now))
+                if saved_pid is None:
+                    saved_pid = old.get("host_pid")
+                    saved_hint = old.get("host_hint") or old.get("host_comm")
+            except Exception:
+                pass
+
+        session_file.write_text(
+            json.dumps(
+                {
+                    "agent": agent,
+                    "session": sid,
+                    "started_at": started_at,
+                    "updated_at": now,
+                    "host_pid": saved_pid,
+                    "host_hint": saved_hint,
+                }
+            )
+        )
+        enable_awake()
+
+    with_lock(_run)
+
+
+def cmd_touch(agent: str) -> None:
+    """Refresh heartbeat for an already-active turn (PostToolUse). Does not create new turns."""
+    payload = read_hook_stdin()
+    sid, _ = extract_session_id(payload)
+
+    def _run():
+        session_file = ACTIVE_DIR / f"{agent}-{sid}.json"
+        if not session_file.exists():
+            return
+        try:
+            data = json.loads(session_file.read_text())
+            data["updated_at"] = time.time()
+            session_file.write_text(json.dumps(data))
+            cancel_sleep_timer()
+        except Exception:
+            pass
+
+    with_lock(_run)
+
+
+def cmd_stop(agent: str) -> None:
+    payload = read_hook_stdin()
+    sid, has_explicit_id = extract_session_id(payload)
+    host_pid, _ = (None, None) if has_explicit_id else find_host_process(agent)
+
+    def _run():
+        session_file = ACTIVE_DIR / f"{agent}-{sid}.json"
+        removed = False
+        if session_file.exists():
+            session_file.unlink(missing_ok=True)
+            removed = True
+        elif not has_explicit_id and host_pid is not None:
+            for f in ACTIVE_DIR.glob(f"{agent}-*.json"):
+                try:
+                    d = json.loads(f.read_text())
+                    if d.get("host_pid") == host_pid:
+                        f.unlink(missing_ok=True)
+                        removed = True
+                except Exception:
+                    pass
+
+        remaining = prune_stale_sessions(time.time())
+        if not remaining and (removed or get_sleep_disabled() == "1"):
+            disable_awake(stop_watchdog=True, sleep_if_closed=True, immediate_sleep=False)
+
+    with_lock(_run)
+
+
+def cmd_watchdog() -> None:
+    while True:
+        time.sleep(WATCHDOG_INTERVAL)
+        should_exit = False
+
+        def _check():
+            nonlocal should_exit
+            on_batt, pct = get_battery_info()
+            if on_batt and pct is not None and pct <= MIN_BATT:
+                for f in ACTIVE_DIR.glob("*.json"):
+                    f.unlink(missing_ok=True)
+                disable_awake(stop_watchdog=False, sleep_if_closed=True, immediate_sleep=True)
+                WATCHDOG_PID.unlink(missing_ok=True)
+                should_exit = True
+                return
+            remaining = prune_stale_sessions(time.time())
+            if not remaining:
+                disable_awake(stop_watchdog=False, sleep_if_closed=True, immediate_sleep=False)
+                WATCHDOG_PID.unlink(missing_ok=True)
+                should_exit = True
+
+        with_lock(_check)
+        if should_exit:
+            return
+
+
+def cmd_sleep_if_closed() -> None:
+    time.sleep(SLEEP_GRACE_SEC)
+
+    def _check():
+        SLEEP_TIMER_PID.unlink(missing_ok=True)
+        remaining = prune_stale_sessions(time.time())
+        if remaining:
+            return
+        if get_sleep_disabled() != "0":
+            return
+        lid_closed, causes_sleep = get_clamshell_state()
+        if lid_closed and causes_sleep:
+            trigger_sleep_now()
+
+    with_lock(_check)
+
+
+def cmd_status() -> None:
+    def _run():
+        now = time.time()
+        remaining = prune_stale_sessions(now)
+        on_batt, pct = get_battery_info()
+        sleep_disabled = get_sleep_disabled()
+        lid_ready = has_lid_sudoers()
+        lid_closed, causes_sleep = get_clamshell_state()
+        print(f"SleepDisabled : {sleep_disabled} ({'lid-closed awake ON' if sleep_disabled == '1' else 'normal sleep'})")
+        print(f"Lid sudoers   : {'configured' if lid_ready else 'not configured (open-lid only)'}")
+        lid_txt = "closed" if lid_closed else "open"
+        mode_txt = "external-display clamshell" if not causes_sleep else "standalone laptop"
+        print(f"Lid state     : {lid_txt} ({mode_txt})")
+        power_src = "Battery" if on_batt else "AC Power"
+        print(f"Power         : {power_src} ({pct if pct is not None else '?'}%, floor: {MIN_BATT}%)")
+        print(f"Timeout       : {TIMEOUT_SEC // 60}m idle heartbeat expiry")
+        print(f"Caffeinate    : {'running' if read_verified_pid(CAFFEINATE_PID, 'caffeinate') else 'stopped'}")
+        print(f"Watchdog      : {'running' if read_verified_pid(WATCHDOG_PID, 'agent-awake') else 'stopped'}")
+        print(f"Active turns  : {len(remaining)}")
+        for f in sorted(remaining):
+            try:
+                d = json.loads(f.read_text())
+                age = int(now - float(d.get("started_at", now)))
+                idle = int(now - float(d.get("updated_at", now)))
+                hpid = d.get("host_pid")
+                hinfo = f", pid={hpid}" if hpid else ""
+                print(f"  - {d.get('agent')} ({d.get('session')}) running {age}s (heartbeat {idle}s ago{hinfo})")
+            except Exception:
+                pass
+
+    with_lock(_run)
+
+
+def cmd_reset() -> None:
+    def _run():
+        for f in ACTIVE_DIR.glob("*.json"):
+            f.unlink(missing_ok=True)
+        cancel_sleep_timer()
+        disable_awake(stop_watchdog=True, sleep_if_closed=False)
+
+    with_lock(_run)
+    print("Cleared all active turns and restored normal sleep (SleepDisabled=0).")
+
+
+def emit_hook_output(action: str, agent: str) -> None:
+    if agent == "antigravity":
+        if action == "stop":
+            print('{"decision": "allow"}')
+        else:
+            print("{}")
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print("Usage: agent-awake <start|touch|stop> <codex|claude|antigravity> | status | reset")
+        sys.exit(0)
+
+    action = sys.argv[1]
+    agent = sys.argv[2] if len(sys.argv) > 2 else "unknown"
+
+    try:
+        if action == "start":
+            cmd_start(agent)
+            emit_hook_output(action, agent)
+        elif action == "touch":
+            cmd_touch(agent)
+            emit_hook_output(action, agent)
+        elif action == "stop":
+            cmd_stop(agent)
+            emit_hook_output(action, agent)
+        elif action == "_watchdog":
+            cmd_watchdog()
+        elif action == "_sleep_if_closed":
+            cmd_sleep_if_closed()
+        elif action == "status":
+            cmd_status()
+        elif action == "reset":
+            cmd_reset()
+        else:
+            print(f"Unknown action: {action}", file=sys.stderr)
+            sys.exit(1)
+    except Exception:
+        # Never block or crash an agent hook.
+        if action in ("start", "touch", "stop"):
+            emit_hook_output(action, agent)
+
+
+if __name__ == "__main__":
+    main()
