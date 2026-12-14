@@ -8,20 +8,24 @@ Safety & reliability features:
 - Reference-counted per agent session (parallel agents wait until ALL finish).
 - Handles normal Stop, manual Interrupt (Esc / Ctrl+C / Stop button), StopFailure,
   and SessionEnd across Codex, Claude Code, and Antigravity.
-- Closed-lid sleep trigger: since `pmset -a disablesleep 0` alone does not sleep
-  an already-closed MacBook, inspects `AppleClamshellState` and
-  `AppleClamshellCausesSleep` and invokes `pmset sleepnow` after a short grace
-  period (never sleeps if lid is open or external-display clamshell mode is active).
+- Transcript watchdog fallback: tails the session's transcript JSONL every 15s so
+  even if an agent skips its Stop hook on manual cancel/disconnect (e.g. Antigravity
+  CANCELED, Codex turn_aborted, Claude interrupted by user, or stalled ERROR_MESSAGE),
+  the wake lock is automatically released within seconds instead of waiting 30m.
+- True closed-lid sleep trigger: checks `AppleClamshellState` + real connected
+  displays via `system_profiler SPDisplaysDataType -json` (avoiding the macOS bug
+  where `disablesleep 1` flips `AppleClamshellCausesSleep` to `No`), then runs
+  `pmset sleepnow` after a short grace period when no external display is attached.
 - Heartbeat (`touch` via PostToolUse / PreInvocation): supports multi-hour /goal
   runs while keeping crash/stuck timeout tight (default 30m).
-- Host PID liveness check: reaps crashed/force-quit agent sessions within 30s.
-- Verified PID killing: checks process cmdline before SIGTERM to avoid PID reuse bugs.
+- Host PID liveness check & verified PID killing to avoid PID reuse bugs.
 - Battery floor failsafe: <= 20% on Battery Power forces immediate sleep recovery.
 - Zero background processes when idle.
 """
 
 from __future__ import annotations
 
+import datetime
 import fcntl
 import json
 import os
@@ -43,11 +47,13 @@ SLEEP_TIMER_PID = STATE_DIR / "sleep_timer.pid"
 
 # 30 minutes without any tool call / model invocation heartbeat
 TIMEOUT_SEC = int(os.environ.get("AGENT_AWAKE_TIMEOUT_SEC", "1800"))
+# Seconds of silence after an ERROR_MESSAGE step before treating a retry loop as stopped
+ERROR_STALE_SEC = int(os.environ.get("AGENT_AWAKE_ERROR_STALE_SEC", "120"))
 # Battery failsafe threshold (%) when unplugged
 MIN_BATT = int(os.environ.get("AGENT_AWAKE_MIN_BATT", "20"))
 # Grace period (seconds) before sleeping an already-closed lid after all turns finish
 SLEEP_GRACE_SEC = int(os.environ.get("AGENT_AWAKE_SLEEP_GRACE_SEC", "20"))
-WATCHDOG_INTERVAL = int(os.environ.get("AGENT_AWAKE_WATCHDOG_INTERVAL", "30"))
+WATCHDOG_INTERVAL = int(os.environ.get("AGENT_AWAKE_WATCHDOG_INTERVAL", "15"))
 
 # Only match long-lived host agent processes (never transient shells or helper node scripts)
 HOST_HINTS = {
@@ -87,6 +93,107 @@ def extract_session_id(payload: dict) -> tuple[str, bool]:
             if cleaned:
                 return cleaned, True
     return "default", False
+
+
+def extract_transcript_path(payload: dict) -> str | None:
+    for key in ("transcriptPath", "transcript_path"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def parse_iso_ts(raw: str | None) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        s = raw.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def read_last_json_line(path: Path, max_bytes: int = 16384) -> tuple[dict | None, str, float | None]:
+    """Read the last non-empty line of a JSONL file cheaply. Returns (obj, raw_line, mtime)."""
+    try:
+        st = path.stat()
+        with path.open("rb") as f:
+            size = st.st_size
+            if size == 0:
+                return None, "", st.st_mtime
+            seek_pos = max(0, size - max_bytes)
+            f.seek(seek_pos)
+            chunk = f.read().decode("utf-8", errors="replace")
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        if not lines:
+            return None, "", st.st_mtime
+        last_line = lines[-1]
+        try:
+            obj = json.loads(last_line)
+            return (obj if isinstance(obj, dict) else None), last_line, st.st_mtime
+        except Exception:
+            return None, last_line, st.st_mtime
+    except Exception:
+        return None, "", None
+
+
+def transcript_shows_stopped(data: dict, now: float) -> bool:
+    """Detect missed Stop/Interrupt hooks by inspecting the tail of the session transcript."""
+    tp_raw = data.get("transcript_path")
+    if not tp_raw or not isinstance(tp_raw, str):
+        return False
+    tp = Path(tp_raw)
+    if not tp.is_file():
+        return False
+
+    agent = str(data.get("agent", ""))
+    updated_at = float(data.get("updated_at", data.get("started_at", 0)))
+    obj, raw_line, mtime = read_last_json_line(tp)
+    if not raw_line:
+        return False
+
+    # Determine the event timestamp from JSON payload or file mtime
+    event_ts: float | None = None
+    if obj:
+        event_ts = parse_iso_ts(obj.get("created_at") or obj.get("timestamp"))
+    if event_ts is None:
+        event_ts = mtime
+
+    # Ignore events clearly older than the current turn's last heartbeat (5s clock slack)
+    if event_ts is not None and event_ts < updated_at - 5.0:
+        return False
+
+    if agent == "antigravity" and obj:
+        status = str(obj.get("status", "")).upper()
+        step_type = str(obj.get("type", "")).upper()
+        # User explicitly cancelled / disconnected mid-turn
+        if status in ("CANCELED", "CANCELLED", "USER_CANCELED"):
+            return True
+        # Terminal error or stalled retry loop (quiet for ERROR_STALE_SEC)
+        if step_type == "ERROR_MESSAGE" or status in ("ERROR", "FAILED"):
+            last_activity = max(updated_at, event_ts or 0.0, mtime or 0.0)
+            if now - last_activity >= ERROR_STALE_SEC:
+                return True
+        return False
+
+    if agent == "codex" and obj:
+        payload = obj.get("payload")
+        if obj.get("type") == "event_msg" and isinstance(payload, dict):
+            ev = str(payload.get("type", ""))
+            if ev in ("turn_aborted", "task_complete"):
+                # Give a small 5s window for normal Stop/Interrupt hook to run first
+                if now - (event_ts or updated_at) >= 5.0:
+                    return True
+        return False
+
+    if agent == "claude":
+        if "interrupted by user" in raw_line.lower():
+            return True
+        return False
+
+    return False
 
 
 def pid_alive(pid: int) -> bool:
@@ -205,8 +312,7 @@ def has_lid_sudoers() -> bool:
         return False
 
 
-def get_clamshell_state() -> tuple[bool, bool]:
-    """Returns (lid_closed, clamshell_causes_sleep)."""
+def is_lid_closed() -> bool:
     try:
         out = subprocess.check_output(
             ["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "4"],
@@ -214,11 +320,38 @@ def get_clamshell_state() -> tuple[bool, bool]:
             stderr=subprocess.DEVNULL,
             timeout=2,
         )
-        lid_closed = '"AppleClamshellState" = Yes' in out
-        causes_sleep = '"AppleClamshellCausesSleep" = Yes' in out
-        return lid_closed, causes_sleep
+        return '"AppleClamshellState" = Yes' in out
     except Exception:
-        return False, False
+        return False
+
+
+def parse_has_external_display(profiler_json: str) -> bool:
+    """Parse `system_profiler SPDisplaysDataType -json` output to detect non-internal displays."""
+    data = json.loads(profiler_json)
+    for gpu in data.get("SPDisplaysDataType", []):
+        for disp in gpu.get("spdisplays_ndrvs", []):
+            conn = str(disp.get("spdisplays_connection_type", "")).lower()
+            dtype = str(disp.get("spdisplays_display_type", "")).lower()
+            if conn == "spdisplays_internal" or "built-in" in dtype:
+                continue
+            return True
+    return False
+
+
+def has_external_display() -> bool:
+    """Detect whether an external monitor is attached (unaffected by `disablesleep 1`)."""
+    try:
+        out = subprocess.check_output(
+            ["/usr/sbin/system_profiler", "SPDisplaysDataType", "-json"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return parse_has_external_display(out)
+    except Exception:
+        # Fail safe: if detection fails, assume no external display only when on battery.
+        on_batt, _ = get_battery_info()
+        return not on_batt
 
 
 def trigger_sleep_now() -> None:
@@ -281,8 +414,9 @@ def cancel_sleep_timer() -> None:
 def schedule_closed_lid_sleep() -> None:
     if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
         return
-    lid_closed, causes_sleep = get_clamshell_state()
-    if not (lid_closed and causes_sleep):
+    # Only check lid_closed on the hot path; external display check happens in _sleep_if_closed
+    # after the grace period (never trust AppleClamshellCausesSleep right after disablesleep 0).
+    if not is_lid_closed():
         return
     if read_verified_pid(SLEEP_TIMER_PID, "agent-awake") is not None:
         return
@@ -318,8 +452,7 @@ def disable_awake(
         kill_verified_pid(WATCHDOG_PID, "agent-awake")
     if sleep_if_closed:
         if immediate_sleep:
-            lid_closed, causes_sleep = get_clamshell_state()
-            if lid_closed and causes_sleep:
+            if is_lid_closed() and not has_external_display():
                 trigger_sleep_now()
         else:
             schedule_closed_lid_sleep()
@@ -340,6 +473,9 @@ def prune_stale_sessions(now: float) -> list[Path]:
                 if not pid_matches(host_pid, str(host_hint)):
                     f.unlink(missing_ok=True)
                     continue
+            if transcript_shows_stopped(data, now):
+                f.unlink(missing_ok=True)
+                continue
             remaining.append(f)
         except Exception:
             f.unlink(missing_ok=True)
@@ -382,6 +518,7 @@ def with_lock(fn):
 def cmd_start(agent: str) -> None:
     payload = read_hook_stdin()
     sid, _ = extract_session_id(payload)
+    transcript_path = extract_transcript_path(payload)
     host_pid, host_hint = find_host_process(agent)
 
     def _run():
@@ -393,6 +530,7 @@ def cmd_start(agent: str) -> None:
         session_file = ACTIVE_DIR / f"{agent}-{sid}.json"
         started_at = now
         saved_pid, saved_hint = host_pid, host_hint
+        saved_tp = transcript_path
         if session_file.exists():
             try:
                 old = json.loads(session_file.read_text())
@@ -400,6 +538,8 @@ def cmd_start(agent: str) -> None:
                 if saved_pid is None:
                     saved_pid = old.get("host_pid")
                     saved_hint = old.get("host_hint") or old.get("host_comm")
+                if not saved_tp:
+                    saved_tp = old.get("transcript_path")
             except Exception:
                 pass
 
@@ -412,6 +552,7 @@ def cmd_start(agent: str) -> None:
                     "updated_at": now,
                     "host_pid": saved_pid,
                     "host_hint": saved_hint,
+                    "transcript_path": saved_tp,
                 }
             )
         )
@@ -424,6 +565,7 @@ def cmd_touch(agent: str) -> None:
     """Refresh heartbeat for an already-active turn (PostToolUse). Does not create new turns."""
     payload = read_hook_stdin()
     sid, _ = extract_session_id(payload)
+    transcript_path = extract_transcript_path(payload)
 
     def _run():
         session_file = ACTIVE_DIR / f"{agent}-{sid}.json"
@@ -432,6 +574,8 @@ def cmd_touch(agent: str) -> None:
         try:
             data = json.loads(session_file.read_text())
             data["updated_at"] = time.time()
+            if transcript_path and not data.get("transcript_path"):
+                data["transcript_path"] = transcript_path
             session_file.write_text(json.dumps(data))
             cancel_sleep_timer()
         except Exception:
@@ -504,8 +648,7 @@ def cmd_sleep_if_closed() -> None:
             return
         if get_sleep_disabled() != "0":
             return
-        lid_closed, causes_sleep = get_clamshell_state()
-        if lid_closed and causes_sleep:
+        if is_lid_closed() and not has_external_display():
             trigger_sleep_now()
 
     with_lock(_check)
@@ -518,15 +661,16 @@ def cmd_status() -> None:
         on_batt, pct = get_battery_info()
         sleep_disabled = get_sleep_disabled()
         lid_ready = has_lid_sudoers()
-        lid_closed, causes_sleep = get_clamshell_state()
+        lid_closed = is_lid_closed()
+        ext_disp = has_external_display()
         print(f"SleepDisabled : {sleep_disabled} ({'lid-closed awake ON' if sleep_disabled == '1' else 'normal sleep'})")
         print(f"Lid sudoers   : {'configured' if lid_ready else 'not configured (open-lid only)'}")
         lid_txt = "closed" if lid_closed else "open"
-        mode_txt = "external-display clamshell" if not causes_sleep else "standalone laptop"
-        print(f"Lid state     : {lid_txt} ({mode_txt})")
+        disp_txt = "external monitor attached" if ext_disp else "built-in display only"
+        print(f"Lid state     : {lid_txt} ({disp_txt})")
         power_src = "Battery" if on_batt else "AC Power"
         print(f"Power         : {power_src} ({pct if pct is not None else '?'}%, floor: {MIN_BATT}%)")
-        print(f"Timeout       : {TIMEOUT_SEC // 60}m idle heartbeat expiry")
+        print(f"Timeout       : {TIMEOUT_SEC // 60}m idle heartbeat / {ERROR_STALE_SEC}s stalled error")
         print(f"Caffeinate    : {'running' if read_verified_pid(CAFFEINATE_PID, 'caffeinate') else 'stopped'}")
         print(f"Watchdog      : {'running' if read_verified_pid(WATCHDOG_PID, 'agent-awake') else 'stopped'}")
         print(f"Active turns  : {len(remaining)}")
