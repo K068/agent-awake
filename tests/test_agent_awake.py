@@ -196,6 +196,252 @@ class AgentAwakeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertEqual(len(self.active_files()), 0)
 
+    def test_parse_pmset_assertions(self) -> None:
+        mod = load_module()
+        sample = """
+2026-12-17 17:00:00 +0800
+Assertion status system-wide:
+   PreventUserIdleSystemSleep     1
+Listed by owning process:
+   pid 64483(ChatGPT): [0x0007f7b70001988d] 00:06:13 NoIdleSleepAssertion named: "Electron"
+\tDetails: something
+   pid 64483(ChatGPT): [0x0007f7b70001988e] 00:01:00 NoIdleSleepAssertion named: "Playing audio"
+   pid 16215(caffeinate): [0x0007f7b70001988f] 00:01:43 PreventUserIdleSystemSleep named: "caffeinate command-line tool"
+   pid 30159(WindowServer): [0x0007df160009956f] 00:00:00 UserIsActive named: "com.apple.iohideventsystem.queue.tickle"
+Kernel Assertions: 0x100=MAGICWAKE
+   id=543  level=255 0x100=MAGICWAKE description=en0
+"""
+        parsed = mod.parse_pmset_assertions(sample)
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual(parsed[0]["pid"], 64483)
+        self.assertEqual(parsed[0]["process"], "ChatGPT")
+        self.assertEqual(parsed[0]["assertion_type"], "NoIdleSleepAssertion")
+        self.assertEqual(parsed[0]["assertion_name"], "Electron")
+        self.assertEqual(parsed[3]["assertion_type"], "UserIsActive")
+
+    def test_assertion_rule_matching_and_self_exclusion(self) -> None:
+        mod = load_module()
+        assertions = [
+            {"pid": 1001, "process": "ChatGPT", "assertion_type": "NoIdleSleepAssertion", "assertion_name": "Electron"},
+            {"pid": 1001, "process": "ChatGPT", "assertion_type": "NoIdleSleepAssertion", "assertion_name": "Playing audio"},
+            {"pid": 1002, "process": "caffeinate", "assertion_type": "PreventUserIdleSystemSleep", "assertion_name": "caffeinate command-line tool"},
+            {"pid": 1003, "process": "Blender", "assertion_type": "PreventUserIdleSystemSleep", "assertion_name": "Render frame 42"},
+            {"pid": 1003, "process": "Blender", "assertion_type": "UserIsActive", "assertion_name": "UI event"},
+            {"pid": 1004, "process": "codex", "assertion_type": "PreventUserIdleSystemSleep", "assertion_name": "Codex turn"},
+        ]
+        paths = {
+            1001: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+            1002: "/usr/bin/caffeinate",
+            1003: "/Applications/Blender.app/Contents/MacOS/Blender",
+            1004: "/usr/local/bin/codex",
+        }
+        rules = [
+            {"id": "codex-desktop", "process": "ChatGPT", "assertion_type": "NoIdleSleepAssertion", "name_equals": "Electron"},
+            {"id": "disabled-rule", "enabled": False, "process": "Blender"},
+            {"id": "blender-render", "process": ["blender", "handbrake"], "path_contains": "/Applications/Blender.app", "name_prefix": "Render", "name_not_contains": ["audio"]},
+            {"id": "broad-caffeinate-guard", "assertion_type": "PreventUserIdleSystemSleep", "process": "caffeinate"},
+            {"id": "default-sleep-only", "process": "codex"},
+        ]
+        # Filter disabled rules via load_assertion_rules behavior
+        enabled_rules = [r for r in rules if r.get("enabled", True)]
+        matches = mod.match_assertion_rules(assertions, enabled_rules, own_caffeinate_pid=1002, path_lookup=lambda p: paths.get(p, ""))
+        ids = [m["id"] for m in matches]
+        self.assertEqual(ids, ["blender-render", "codex-desktop", "default-sleep-only"])
+
+    def test_sync_assertions_idempotent_lifecycle(self) -> None:
+        # Start a hook turn + sync an assertion turn
+        self.run_cli("start", "antigravity", payload={"conversationId": "ag1"})
+        r1 = self.run_cli(
+            "sync-assertions",
+            payload={
+                "active": [
+                    {
+                        "id": "codex-desktop",
+                        "pid": os.getpid(),
+                        "process": "python",
+                        "assertion_type": "NoIdleSleepAssertion",
+                        "assertion_name": "Electron",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(r1.returncode, 0)
+        names = [f.name for f in self.active_files()]
+        self.assertEqual(names, ["antigravity-ag1.json", "assertion-codex-desktop.json"])
+
+        # Empty assertion sync removes only assertion-*.json, preserving hook turns
+        r2 = self.run_cli("sync-assertions", payload={"active": []})
+        self.assertEqual(r2.returncode, 0)
+        names = [f.name for f in self.active_files()]
+        self.assertEqual(names, ["antigravity-ag1.json"])
+
+    def test_stop_reconciles_live_assertions_prevents_race_kill(self) -> None:
+        cfg_path = Path(self.tmpdir.name) / "assertions.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "rules": [
+                        {
+                            "id": "codex-desktop",
+                            "process": "python",
+                            "assertion_type": "NoIdleSleepAssertion",
+                            "name_equals": "Electron",
+                        }
+                    ]
+                }
+            )
+        )
+        mock_path = Path(self.tmpdir.name) / "mock_assertions.json"
+        mock_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "pid": os.getpid(),
+                        "process": "python",
+                        "assertion_type": "NoIdleSleepAssertion",
+                        "assertion_name": "Electron",
+                    }
+                ]
+            )
+        )
+        self.env["AGENT_AWAKE_ASSERTIONS_CONFIG"] = str(cfg_path)
+        self.env["AGENT_AWAKE_MOCK_ASSERTIONS"] = str(mock_path)
+
+        self.run_cli("start", "antigravity", payload={"conversationId": "ag-race"})
+        self.assertEqual(len(self.active_files()), 1)
+
+        # Stopping antigravity while mocked ChatGPT/Codex assertion is active must keep awake
+        self.run_cli("stop", "antigravity", payload={"conversationId": "ag-race"})
+        names = [f.name for f in self.active_files()]
+        self.assertEqual(names, ["assertion-codex-desktop.json"])
+
+        # Simulate monitor stopped (>90s since last heartbeat) AND assertion disappeared -> must reap
+        mock_path.write_text(json.dumps([]))
+        sf = self.state_dir / "active" / "assertion-codex-desktop.json"
+        d = json.loads(sf.read_text())
+        d["updated_at"] = time.time() - 120
+        sf.write_text(json.dumps(d))
+        self.run_cli("status")
+        self.assertEqual(len(self.active_files()), 0)
+
+    def test_run_command_wrapper_lifecycle_and_exit_code(self) -> None:
+        marker = Path(self.tmpdir.name) / "seen_active.txt"
+        py_snippet = (
+            f"import glob, pathlib; "
+            f"files = sorted(glob.glob({str(self.state_dir / 'active' / 'myjob-*.json')!r})); "
+            f"pathlib.Path({str(marker)!r}).write_text(str(len(files))); "
+            f"raise SystemExit(42)"
+        )
+        r = self.run_cli("run", "--name", "myjob", "--", "python3", "-c", py_snippet)
+        self.assertEqual(r.returncode, 42)
+        self.assertEqual(marker.read_text(), "1")
+        # Cleaned up after child exit
+        self.assertEqual(len(self.active_files()), 0)
+
+    def test_native_monitor_once_matches_real_iokit_assertion(self) -> None:
+        monitor_src = Path(__file__).resolve().parent.parent / "monitor" / "agent-awake-monitor.m"
+        if not monitor_src.is_file():
+            self.skipTest("monitor source not found")
+        clang = subprocess.run(["which", "clang"], capture_output=True, text=True)
+        if clang.returncode != 0:
+            self.skipTest("clang not available")
+
+        monitor_bin = Path(self.tmpdir.name) / "agent-awake-monitor"
+        build = subprocess.run(
+            [
+                "clang",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fobjc-arc",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "IOKit",
+                str(monitor_src),
+                "-o",
+                str(monitor_bin),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(build.returncode, 0, msg=build.stderr)
+
+        token = f"agent-awake-test-{os.getpid()}-{int(time.time())}"
+        cfg_path = Path(self.tmpdir.name) / "assertions.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "rules": [
+                        {
+                            "id": "iokit-live-test",
+                            "assertion_type": "PreventUserIdleSystemSleep",
+                            "name_equals": token,
+                        }
+                    ]
+                }
+            )
+        )
+
+        # Spawn a child holding a real IOKit power assertion
+        holder_code = f"""
+import ctypes, time, sys
+cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+iokit = ctypes.CDLL('/System/Library/Frameworks/IOKit.framework/IOKit')
+cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+iokit.IOPMAssertionCreateWithName.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+iokit.IOPMAssertionCreateWithName.restype = ctypes.c_int
+atype = cf.CFStringCreateWithCString(None, b'PreventUserIdleSystemSleep', 0x08000100)
+aname = cf.CFStringCreateWithCString(None, {token.encode()!r}, 0x08000100)
+aid = ctypes.c_uint32(0)
+rc = iokit.IOPMAssertionCreateWithName(atype, 255, aname, ctypes.byref(aid))
+print('READY', rc, flush=True)
+sys.stdin.read()
+"""
+        holder = subprocess.Popen(
+            ["python3", "-c", holder_code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = holder.stdout.readline().strip()
+            self.assertEqual(ready, "READY 0")
+
+            res = subprocess.run(
+                [str(monitor_bin), "--config", str(cfg_path), "--state-dir", str(self.state_dir), "--once"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(len(data["active"]), 1)
+            self.assertEqual(data["active"][0]["id"], "iokit-live-test")
+            self.assertEqual(data["active"][0]["pid"], holder.pid)
+            self.assertEqual(data["active"][0]["assertion_name"], token)
+        finally:
+            if holder.stdin:
+                holder.stdin.close()
+            holder.wait(timeout=5)
+            if holder.stdout:
+                holder.stdout.close()
+            if holder.stderr:
+                holder.stderr.close()
+
+        # After holder exits, assertion must disappear
+        res_after = subprocess.run(
+            [str(monitor_bin), "--config", str(cfg_path), "--state-dir", str(self.state_dir), "--once"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(res_after.returncode, 0)
+        self.assertEqual(json.loads(res_after.stdout)["active"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

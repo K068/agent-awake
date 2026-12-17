@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "poll_interval_sec": 3,
+  "rules": [
+    {
+      "id": "codex-desktop",
+      "enabled": true,
+      "process": "ChatGPT",
+      "assertion_type": "NoIdleSleepAssertion",
+      "name_equals": "Electron",
+      "description": "Codex Desktop (ChatGPT.app) active turn while preventSleepWhileRunning is enabled"
+    },
+    {
+      "id": "codex-cli",
+      "enabled": true,
+      "process": "codex",
+      "assertion_type": "PreventUserIdleSystemSleep",
+      "description": "Codex CLI active turn while features.prevent_idle_sleep is enabled"
+    }
+  ]
+}

@@ -33,6 +33,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -44,6 +45,19 @@ LOCK_FILE = STATE_DIR / "lock"
 CAFFEINATE_PID = STATE_DIR / "caffeinate.pid"
 WATCHDOG_PID = STATE_DIR / "watchdog.pid"
 SLEEP_TIMER_PID = STATE_DIR / "sleep_timer.pid"
+
+ASSERTIONS_CONFIG = Path(
+    os.environ.get(
+        "AGENT_AWAKE_ASSERTIONS_CONFIG",
+        str(Path.home() / ".config" / "agent-awake" / "assertions.json"),
+    )
+)
+DEFAULT_SLEEP_ASSERTION_TYPES = (
+    "NoIdleSleepAssertion",
+    "PreventUserIdleSystemSleep",
+    "PreventSystemSleep",
+)
+RUN_HEARTBEAT_INTERVAL = int(os.environ.get("AGENT_AWAKE_RUN_HEARTBEAT_SEC", "60"))
 
 # 30 minutes without any tool call / model invocation heartbeat
 TIMEOUT_SEC = int(os.environ.get("AGENT_AWAKE_TIMEOUT_SEC", "1800"))
@@ -460,6 +474,7 @@ def disable_awake(
 
 def prune_stale_sessions(now: float) -> list[Path]:
     remaining: list[Path] = []
+    live_assertion_ids: set[str] | None = None
     for f in ACTIVE_DIR.glob("*.json"):
         try:
             data = json.loads(f.read_text())
@@ -473,6 +488,23 @@ def prune_stale_sessions(now: float) -> list[Path]:
                 if not pid_matches(host_pid, str(host_hint)):
                     f.unlink(missing_ok=True)
                     continue
+            # If monitor stopped sending 60s heartbeats for an assertion entry, re-verify live
+            if data.get("source") == "assertion" and (now - updated) > 90:
+                can_check = (
+                    os.environ.get("AGENT_AWAKE_DRY_RUN") != "1"
+                    or bool(os.environ.get("AGENT_AWAKE_MOCK_ASSERTIONS"))
+                )
+                if can_check:
+                    if live_assertion_ids is None:
+                        rules, _ = load_assertion_rules()
+                        own_caff = read_verified_pid(CAFFEINATE_PID, "caffeinate")
+                        matches = match_assertion_rules(
+                            get_live_pmset_assertions(), rules, own_caffeinate_pid=own_caff
+                        )
+                        live_assertion_ids = {m["id"] for m in matches}
+                    if str(data.get("session", "")) not in live_assertion_ids:
+                        f.unlink(missing_ok=True)
+                        continue
             if transcript_shows_stopped(data, now):
                 f.unlink(missing_ok=True)
                 continue
@@ -584,6 +616,305 @@ def cmd_touch(agent: str) -> None:
     with_lock(_run)
 
 
+def sanitize_id(raw: object) -> str | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw)[:64]
+    return cleaned or None
+
+
+def _as_str_list(val: object) -> list[str]:
+    if isinstance(val, str):
+        return [val] if val else []
+    if isinstance(val, list):
+        return [str(x) for x in val if isinstance(x, str) and x]
+    return []
+
+
+def load_assertion_rules(config_path: Path | None = None) -> tuple[list[dict], int]:
+    """Load enabled assertion-escalation rules. Returns (enabled_rules, total_rules)."""
+    path = config_path or ASSERTIONS_CONFIG
+    if not path.is_file():
+        return [], 0
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            return [], 0
+        raw_rules = cfg.get("rules")
+        if not isinstance(raw_rules, list):
+            return [], 0
+        enabled: list[dict] = []
+        total = 0
+        for item in raw_rules:
+            if not isinstance(item, dict):
+                continue
+            rid = sanitize_id(item.get("id"))
+            if not rid:
+                continue
+            total += 1
+            if item.get("enabled", True) is False:
+                continue
+            copy = dict(item)
+            copy["_sanitized_id"] = rid
+            enabled.append(copy)
+        return enabled, total
+    except Exception:
+        return [], 0
+
+
+_PMSET_ASSERTION_RE = re.compile(
+    r'^\s*pid\s+(\d+)\(([^)]+)\):\s+\[[^\]]+\]\s+\S+\s+(\S+)\s+named:\s+"(.*)"\s*$'
+)
+
+
+def parse_pmset_assertions(text: str) -> list[dict]:
+    """Parse `pmset -g assertions` output into a list of active per-process assertions."""
+    results: list[dict] = []
+    in_process_list = False
+    for line in text.splitlines():
+        if line.startswith("Listed by owning process:"):
+            in_process_list = True
+            continue
+        if in_process_list and line.startswith("Kernel Assertions:"):
+            break
+        if not in_process_list:
+            continue
+        m = _PMSET_ASSERTION_RE.match(line)
+        if not m:
+            continue
+        results.append(
+            {
+                "pid": int(m.group(1)),
+                "process": m.group(2),
+                "assertion_type": m.group(3),
+                "assertion_name": m.group(4),
+            }
+        )
+    return results
+
+
+def get_process_path(pid: int) -> str:
+    try:
+        out = subprocess.check_output(
+            ["/bin/ps", "-p", str(pid), "-o", "comm="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        return out
+    except Exception:
+        return ""
+
+
+def get_live_pmset_assertions() -> list[dict]:
+    mock_path = os.environ.get("AGENT_AWAKE_MOCK_ASSERTIONS")
+    if mock_path:
+        try:
+            data = json.loads(Path(mock_path).read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
+            if isinstance(data, dict) and isinstance(data.get("assertions"), list):
+                return data["assertions"]
+        except Exception:
+            return []
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/pmset", "-g", "assertions"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return parse_pmset_assertions(out)
+    except Exception:
+        return []
+
+
+def rule_matches_assertion(
+    rule: dict,
+    assertion: dict,
+    own_caffeinate_pid: int | None = None,
+    path_lookup=None,
+) -> bool:
+    pid = assertion.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    if pid == os.getpid() or (own_caffeinate_pid is not None and pid == own_caffeinate_pid):
+        return False
+
+    proc = str(assertion.get("process", ""))
+    proc_low = proc.lower()
+    if not rule.get("allow_caffeinate", False) and proc_low == "caffeinate":
+        return False
+
+    proc_list = _as_str_list(rule.get("process"))
+    if proc_list and proc_low not in [p.lower() for p in proc_list]:
+        return False
+
+    proc_contains = rule.get("process_contains")
+    if isinstance(proc_contains, str) and proc_contains:
+        if proc_contains.lower() not in proc_low:
+            return False
+
+    path_contains = rule.get("path_contains")
+    if isinstance(path_contains, str) and path_contains:
+        proc_path = str(assertion.get("process_path", ""))
+        if not proc_path and path_lookup is not None:
+            proc_path = path_lookup(pid)
+        if path_contains.lower() not in proc_path.lower():
+            return False
+
+    atype = str(assertion.get("assertion_type", ""))
+    aname = str(assertion.get("assertion_name", ""))
+
+    type_list = _as_str_list(rule.get("assertion_type"))
+    has_name_filter = any(
+        isinstance(rule.get(k), str) and bool(rule.get(k))
+        for k in ("name_equals", "name_prefix", "name_contains")
+    )
+    if not type_list and not has_name_filter:
+        type_list = list(DEFAULT_SLEEP_ASSERTION_TYPES)
+    if type_list and atype.lower() not in [t.lower() for t in type_list]:
+        return False
+
+    name_eq = rule.get("name_equals")
+    if isinstance(name_eq, str) and name_eq:
+        if aname != name_eq:
+            return False
+
+    name_pref = rule.get("name_prefix")
+    if isinstance(name_pref, str) and name_pref:
+        if not aname.startswith(name_pref):
+            return False
+
+    name_cont = rule.get("name_contains")
+    if isinstance(name_cont, str) and name_cont:
+        if name_cont.lower() not in aname.lower():
+            return False
+
+    not_cont_list = _as_str_list(rule.get("name_not_contains"))
+    if not_cont_list:
+        aname_low = aname.lower()
+        for excl in not_cont_list:
+            if excl.lower() in aname_low:
+                return False
+
+    return True
+
+
+def match_assertion_rules(
+    assertions: list[dict],
+    rules: list[dict],
+    own_caffeinate_pid: int | None = None,
+    path_lookup=None,
+) -> list[dict]:
+    if not rules or not assertions:
+        return []
+    path_cache: dict[int, str] = {}
+
+    def _cached_path(pid: int) -> str:
+        if pid not in path_cache:
+            path_cache[pid] = path_lookup(pid) if path_lookup else get_process_path(pid)
+        return path_cache[pid]
+
+    matched_by_id: dict[str, dict] = {}
+    for a in assertions:
+        for rule in rules:
+            rid = rule.get("_sanitized_id") or sanitize_id(rule.get("id"))
+            if not rid or rid in matched_by_id:
+                continue
+            if rule_matches_assertion(rule, a, own_caffeinate_pid, _cached_path):
+                matched_by_id[rid] = {
+                    "id": rid,
+                    "pid": a["pid"],
+                    "process": a.get("process", ""),
+                    "assertion_type": a.get("assertion_type", ""),
+                    "assertion_name": a.get("assertion_name", ""),
+                }
+    return [matched_by_id[k] for k in sorted(matched_by_id.keys())]
+
+
+def find_monitor_pid() -> int | None:
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/pgrep", "-f", "agent-awake-monitor"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        for line in out.splitlines():
+            line = line.strip()
+            if line.isdigit():
+                pid = int(line)
+                if pid != os.getpid():
+                    return pid
+    except Exception:
+        pass
+    return None
+
+
+def write_assertion_sessions_locked(active_items: list[dict], now: float) -> bool:
+    """Sync ACTIVE_DIR/assertion-*.json with active_items. Returns True if any old entry was removed."""
+    desired: dict[str, dict] = {}
+    for item in active_items:
+        if not isinstance(item, dict):
+            continue
+        rid = sanitize_id(item.get("id"))
+        if not rid:
+            continue
+        desired[rid] = item
+
+    removed = False
+    for f in ACTIVE_DIR.glob("assertion-*.json"):
+        rid = f.stem[len("assertion-"):]
+        if rid not in desired:
+            f.unlink(missing_ok=True)
+            removed = True
+
+    for rid, item in desired.items():
+        session_file = ACTIVE_DIR / f"assertion-{rid}.json"
+        started_at = now
+        if session_file.exists():
+            try:
+                old = json.loads(session_file.read_text())
+                started_at = float(old.get("started_at", now))
+            except Exception:
+                pass
+        pid = item.get("pid")
+        proc = str(item.get("process", ""))
+        session_file.write_text(
+            json.dumps(
+                {
+                    "source": "assertion",
+                    "agent": "assertion",
+                    "session": rid,
+                    "started_at": started_at,
+                    "updated_at": now,
+                    "host_pid": pid if isinstance(pid, int) else None,
+                    "host_hint": proc or None,
+                    "assertion_type": str(item.get("assertion_type", "")),
+                    "assertion_name": str(item.get("assertion_name", "")),
+                }
+            )
+        )
+    return removed
+
+
+def reconcile_live_assertions_locked(now: float) -> list[Path]:
+    """Defense-in-depth check before disabling awake or sleeping: verify no whitelisted
+    macOS power assertion is currently held (prevents race/missed-hook sleep kills)."""
+    if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1" and not os.environ.get("AGENT_AWAKE_MOCK_ASSERTIONS"):
+        return list(ACTIVE_DIR.glob("*.json"))
+    rules, _ = load_assertion_rules()
+    if not rules:
+        return list(ACTIVE_DIR.glob("*.json"))
+    own_caff = read_verified_pid(CAFFEINATE_PID, "caffeinate")
+    assertions = get_live_pmset_assertions()
+    matches = match_assertion_rules(assertions, rules, own_caffeinate_pid=own_caff)
+    if matches:
+        write_assertion_sessions_locked(matches, now)
+    return prune_stale_sessions(now)
+
+
 def cmd_stop(agent: str) -> None:
     payload = read_hook_stdin()
     sid, has_explicit_id = extract_session_id(payload)
@@ -605,11 +936,185 @@ def cmd_stop(agent: str) -> None:
                 except Exception:
                     pass
 
-        remaining = prune_stale_sessions(time.time())
-        if not remaining and (removed or get_sleep_disabled() == "1"):
+        now = time.time()
+        remaining = prune_stale_sessions(now)
+        if not remaining:
+            remaining = reconcile_live_assertions_locked(now)
+        if remaining:
+            enable_awake()
+        elif removed or get_sleep_disabled() == "1":
             disable_awake(stop_watchdog=True, sleep_if_closed=True, immediate_sleep=False)
 
     with_lock(_run)
+
+
+def cmd_sync_assertions() -> None:
+    """Sync active assertion-backed sessions from stdin JSON or live `pmset -g assertions`."""
+    payload = read_hook_stdin()
+    active_items: list[dict] | None = None
+    if isinstance(payload.get("active"), list):
+        active_items = payload["active"]
+
+    def _run():
+        now = time.time()
+        on_batt, pct = get_battery_info()
+        if on_batt and pct is not None and pct <= MIN_BATT:
+            for f in ACTIVE_DIR.glob("*.json"):
+                f.unlink(missing_ok=True)
+            disable_awake(stop_watchdog=True, sleep_if_closed=True, immediate_sleep=True)
+            return
+
+        items = active_items
+        if items is None:
+            rules, _ = load_assertion_rules()
+            own_caff = read_verified_pid(CAFFEINATE_PID, "caffeinate")
+            items = match_assertion_rules(get_live_pmset_assertions(), rules, own_caffeinate_pid=own_caff)
+
+        removed = write_assertion_sessions_locked(items, now)
+        remaining = prune_stale_sessions(now)
+        if remaining:
+            enable_awake()
+        elif removed or get_sleep_disabled() == "1":
+            disable_awake(stop_watchdog=True, sleep_if_closed=True, immediate_sleep=False)
+
+    with_lock(_run)
+
+
+def cmd_assertions() -> None:
+    """Inspect currently held macOS power assertions and which rules match them."""
+    rules, total_rules = load_assertion_rules()
+    own_caff = read_verified_pid(CAFFEINATE_PID, "caffeinate")
+    assertions = get_live_pmset_assertions()
+    matches = match_assertion_rules(assertions, rules, own_caffeinate_pid=own_caff)
+    matched_keys = {(m["pid"], m["assertion_type"], m["assertion_name"]): m["id"] for m in matches}
+    mon_pid = find_monitor_pid()
+
+    print(f"Config        : {ASSERTIONS_CONFIG} ({len(rules)}/{total_rules} rules enabled)")
+    print(f"Monitor       : {'running (pid=' + str(mon_pid) + ')' if mon_pid else 'stopped'}")
+    print(f"Matched rules : {len(matches)}")
+    for m in matches:
+        print(f"  [MATCH {m['id']}] pid={m['pid']} ({m['process']}) {m['assertion_type']} \"{m['assertion_name']}\"")
+    print(f"\nAll active macOS assertions ({len(assertions)}):")
+    for a in assertions:
+        key = (a["pid"], a["assertion_type"], a["assertion_name"])
+        tag = f"  <-- matched: {matched_keys[key]}" if key in matched_keys else ""
+        if own_caff and a["pid"] == own_caff:
+            tag = "  <-- agent-awake self (ignored)"
+        print(f"  pid={a['pid']:<6d} {a['process']:<20s} {a['assertion_type']:<28s} \"{a['assertion_name']}\"{tag}")
+
+
+def cmd_run(argv: list[str]) -> int:
+    """Run an arbitrary command while keeping macOS awake (including lid-closed)."""
+    label = "run"
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--":
+            i += 1
+            break
+        if argv[i] == "--name" and i + 1 < len(argv):
+            label = sanitize_id(argv[i + 1]) or "run"
+            i += 2
+            continue
+        break
+    cmd = argv[i:]
+    if not cmd:
+        print("Usage: agent-awake run [--name <label>] -- <command> [args...]", file=sys.stderr)
+        return 2
+
+    sid = f"{os.getpid()}-{int(time.time() * 1000) % 1000000}"
+    session_file = ACTIVE_DIR / f"{label}-{sid}.json"
+    stop_event = threading.Event()
+
+    def _register():
+        on_batt, pct = get_battery_info()
+        if on_batt and pct is not None and pct <= MIN_BATT:
+            return False
+        now = time.time()
+        prune_stale_sessions(now)
+        session_file.write_text(
+            json.dumps(
+                {
+                    "source": "run",
+                    "agent": label,
+                    "session": sid,
+                    "started_at": now,
+                    "updated_at": now,
+                    "host_pid": os.getpid(),
+                    "host_hint": "agent-awake",
+                    "command": " ".join(cmd)[:200],
+                }
+            )
+        )
+        enable_awake()
+        return True
+
+    def _heartbeat_loop():
+        while not stop_event.wait(RUN_HEARTBEAT_INTERVAL):
+            def _touch():
+                if not session_file.exists():
+                    return
+                try:
+                    d = json.loads(session_file.read_text())
+                    d["updated_at"] = time.time()
+                    session_file.write_text(json.dumps(d))
+                    cancel_sleep_timer()
+                except Exception:
+                    pass
+            with_lock(_touch)
+
+    def _unregister():
+        def _cleanup():
+            removed = session_file.exists()
+            session_file.unlink(missing_ok=True)
+            now = time.time()
+            remaining = prune_stale_sessions(now)
+            if not remaining:
+                remaining = reconcile_live_assertions_locked(now)
+            if remaining:
+                enable_awake()
+            elif removed or get_sleep_disabled() == "1":
+                disable_awake(stop_watchdog=True, sleep_if_closed=True, immediate_sleep=False)
+        with_lock(_cleanup)
+
+    with_lock(_register)
+    hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+    hb_thread.start()
+
+    child: subprocess.Popen | None = None
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def _forward(signum, _frame):
+        if child is not None and child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _forward)
+    signal.signal(signal.SIGINT, _forward)
+
+    rc = 1
+    try:
+        child = subprocess.Popen(cmd)
+        rc = child.wait()
+    except FileNotFoundError:
+        print(f"agent-awake run: command not found: {cmd[0]}", file=sys.stderr)
+        rc = 127
+    except KeyboardInterrupt:
+        if child is not None and child.poll() is None:
+            try:
+                child.terminate()
+                child.wait(timeout=3)
+            except Exception:
+                pass
+        rc = 130
+    finally:
+        stop_event.set()
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        _unregister()
+    return rc
 
 
 def cmd_watchdog() -> None:
@@ -627,7 +1132,10 @@ def cmd_watchdog() -> None:
                 WATCHDOG_PID.unlink(missing_ok=True)
                 should_exit = True
                 return
-            remaining = prune_stale_sessions(time.time())
+            now = time.time()
+            remaining = prune_stale_sessions(now)
+            if not remaining:
+                remaining = reconcile_live_assertions_locked(now)
             if not remaining:
                 disable_awake(stop_watchdog=False, sleep_if_closed=True, immediate_sleep=False)
                 WATCHDOG_PID.unlink(missing_ok=True)
@@ -643,8 +1151,12 @@ def cmd_sleep_if_closed() -> None:
 
     def _check():
         SLEEP_TIMER_PID.unlink(missing_ok=True)
-        remaining = prune_stale_sessions(time.time())
+        now = time.time()
+        remaining = prune_stale_sessions(now)
+        if not remaining:
+            remaining = reconcile_live_assertions_locked(now)
         if remaining:
+            enable_awake()
             return
         if get_sleep_disabled() != "0":
             return
@@ -663,6 +1175,8 @@ def cmd_status() -> None:
         lid_ready = has_lid_sudoers()
         lid_closed = is_lid_closed()
         ext_disp = has_external_display()
+        mon_pid = find_monitor_pid()
+        rules, total_rules = load_assertion_rules()
         print(f"SleepDisabled : {sleep_disabled} ({'lid-closed awake ON' if sleep_disabled == '1' else 'normal sleep'})")
         print(f"Lid sudoers   : {'configured' if lid_ready else 'not configured (open-lid only)'}")
         lid_txt = "closed" if lid_closed else "open"
@@ -673,6 +1187,8 @@ def cmd_status() -> None:
         print(f"Timeout       : {TIMEOUT_SEC // 60}m idle heartbeat / {ERROR_STALE_SEC}s stalled error")
         print(f"Caffeinate    : {'running' if read_verified_pid(CAFFEINATE_PID, 'caffeinate') else 'stopped'}")
         print(f"Watchdog      : {'running' if read_verified_pid(WATCHDOG_PID, 'agent-awake') else 'stopped'}")
+        mon_txt = f"running (pid={mon_pid})" if mon_pid else "stopped"
+        print(f"Monitor       : {mon_txt} ({len(rules)}/{total_rules} assertion rules)")
         print(f"Active turns  : {len(remaining)}")
         for f in sorted(remaining):
             try:
@@ -681,7 +1197,17 @@ def cmd_status() -> None:
                 idle = int(now - float(d.get("updated_at", now)))
                 hpid = d.get("host_pid")
                 hinfo = f", pid={hpid}" if hpid else ""
-                print(f"  - {d.get('agent')} ({d.get('session')}) running {age}s (heartbeat {idle}s ago{hinfo})")
+                if d.get("source") == "assertion":
+                    aname = d.get("assertion_name", "")
+                    proc = d.get("host_hint", "")
+                    extra = f", {proc}: \"{aname}\"" if proc else ""
+                    print(f"  - assertion:{d.get('session')} running {age}s (heartbeat {idle}s ago{hinfo}{extra})")
+                elif d.get("source") == "run":
+                    cmd_s = d.get("command", "")
+                    extra = f", cmd=\"{cmd_s}\"" if cmd_s else ""
+                    print(f"  - run:{d.get('agent')} ({d.get('session')}) running {age}s (heartbeat {idle}s ago{hinfo}{extra})")
+                else:
+                    print(f"  - {d.get('agent')} ({d.get('session')}) running {age}s (heartbeat {idle}s ago{hinfo})")
             except Exception:
                 pass
 
@@ -709,7 +1235,10 @@ def emit_hook_output(action: str, agent: str) -> None:
 
 def main() -> None:
     if len(sys.argv) < 2:
-        print("Usage: agent-awake <start|touch|stop> <codex|claude|antigravity> | status | reset")
+        print(
+            "Usage: agent-awake <start|touch|stop> <agent> | sync-assertions | assertions | "
+            "run [--name <label>] -- <cmd> | status | reset"
+        )
         sys.exit(0)
 
     action = sys.argv[1]
@@ -725,6 +1254,12 @@ def main() -> None:
         elif action == "stop":
             cmd_stop(agent)
             emit_hook_output(action, agent)
+        elif action == "sync-assertions":
+            cmd_sync_assertions()
+        elif action == "assertions":
+            cmd_assertions()
+        elif action == "run":
+            sys.exit(cmd_run(sys.argv[2:]))
         elif action == "_watchdog":
             cmd_watchdog()
         elif action == "_sleep_if_closed":
@@ -736,6 +1271,8 @@ def main() -> None:
         else:
             print(f"Unknown action: {action}", file=sys.stderr)
             sys.exit(1)
+    except SystemExit:
+        raise
     except Exception:
         # Never block or crash an agent hook.
         if action in ("start", "touch", "stop"):

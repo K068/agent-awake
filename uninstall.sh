@@ -2,8 +2,20 @@
 set -euo pipefail
 
 INSTALL_BIN="${HOME}/.local/bin/agent-awake"
-LAUNCH_AGENT="${HOME}/Library/LaunchAgents/com.local.agent-awake-reset.plist"
+MONITOR_BIN="${HOME}/.local/bin/agent-awake-monitor"
+RESET_AGENT="${HOME}/Library/LaunchAgents/com.local.agent-awake-reset.plist"
+MONITOR_AGENT="${HOME}/Library/LaunchAgents/com.local.agent-awake-monitor.plist"
 STATE_DIR="${HOME}/.local/state/agent-awake"
+CONFIG_DIR="${HOME}/.config/agent-awake"
+GUI_DOMAIN="gui/$(id -u)"
+
+if [[ -f "${MONITOR_AGENT}" ]]; then
+  echo "==> Stopping assertion monitor LaunchAgent"
+  launchctl bootout "${GUI_DOMAIN}" "${MONITOR_AGENT}" 2>/dev/null || true
+fi
+if [[ -f "${RESET_AGENT}" ]]; then
+  launchctl bootout "${GUI_DOMAIN}" "${RESET_AGENT}" 2>/dev/null || true
+fi
 
 if [[ -x "${INSTALL_BIN}" ]]; then
   echo "==> Restoring normal macOS sleep"
@@ -62,9 +74,12 @@ if agy_hooks.exists():
         print(f"  [OK] Cleaned {agy_hooks}")
 PY
 
-rm -f "${INSTALL_BIN}" "${LAUNCH_AGENT}"
+rm -f "${INSTALL_BIN}" "${MONITOR_BIN}" "${RESET_AGENT}" "${MONITOR_AGENT}"
 rm -rf "${STATE_DIR}"
 
 echo "==> Uninstalled agent-awake."
+if [[ -d "${CONFIG_DIR}" ]]; then
+  echo "Kept your assertion rules in ${CONFIG_DIR} (remove with: rm -rf ${CONFIG_DIR})"
+fi
 echo "If you configured /etc/sudoers.d/agent-awake, remove it with:"
 echo "  sudo rm -f /etc/sudoers.d/agent-awake"

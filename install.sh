@@ -3,23 +3,36 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_BIN="${HOME}/.local/bin/agent-awake"
-LAUNCH_AGENT="${HOME}/Library/LaunchAgents/com.local.agent-awake-reset.plist"
+MONITOR_BIN="${HOME}/.local/bin/agent-awake-monitor"
+MONITOR_SRC="${SCRIPT_DIR}/monitor/agent-awake-monitor.m"
+CONFIG_DIR="${HOME}/.config/agent-awake"
+ASSERTIONS_CFG="${CONFIG_DIR}/assertions.json"
+DEFAULT_ASSERTIONS_CFG="${SCRIPT_DIR}/assertions.default.json"
+RESET_AGENT="${HOME}/Library/LaunchAgents/com.local.agent-awake-reset.plist"
+MONITOR_AGENT="${HOME}/Library/LaunchAgents/com.local.agent-awake-monitor.plist"
+GUI_DOMAIN="gui/$(id -u)"
 WITH_SUDOERS=0
+WITH_MONITOR=1
 
 for arg in "$@"; do
   case "$arg" in
     --with-sudoers) WITH_SUDOERS=1 ;;
+    --no-monitor) WITH_MONITOR=0 ;;
     -h|--help)
       cat <<EOF
-Usage: ./install.sh [--with-sudoers]
+Usage: ./install.sh [--with-sudoers] [--no-monitor]
 
-Installs agent-awake to ~/.local/bin/agent-awake, configures lifecycle hooks for
+Installs agent-awake to ~/.local/bin/agent-awake, compiles and installs the
+lightweight native IOKit assertion monitor (~/.local/bin/agent-awake-monitor)
+with ~/.config/agent-awake/assertions.json, configures lifecycle hooks for
 Codex, Claude Code, and Antigravity (preserving existing settings), and installs
-the login reset LaunchAgent.
+the macOS LaunchAgents.
 
 Options:
   --with-sudoers   Also configure /etc/sudoers.d/agent-awake for lid-closed sleep
                    control (prompts for your macOS password once).
+  --no-monitor     Skip building/installing the native assertion monitor daemon
+                   (hooks-only mode).
 EOF
       exit 0
       ;;
@@ -30,10 +43,20 @@ EOF
   esac
 done
 
-echo "==> Installing binary to ${INSTALL_BIN}"
+echo "==> Installing CLI to ${INSTALL_BIN}"
 mkdir -p "${HOME}/.local/bin"
-cp "${SCRIPT_DIR}/agent-awake" "${INSTALL_BIN}"
-chmod +x "${INSTALL_BIN}"
+cp "${SCRIPT_DIR}/agent-awake" "${INSTALL_BIN}.tmp"
+chmod +x "${INSTALL_BIN}.tmp"
+mv -f "${INSTALL_BIN}.tmp" "${INSTALL_BIN}"
+
+echo "==> Installing assertion rules config to ${ASSERTIONS_CFG}"
+mkdir -p "${CONFIG_DIR}"
+if [[ ! -f "${ASSERTIONS_CFG}" && -f "${DEFAULT_ASSERTIONS_CFG}" ]]; then
+  cp "${DEFAULT_ASSERTIONS_CFG}" "${ASSERTIONS_CFG}"
+  echo "  [OK] Created default ${ASSERTIONS_CFG}"
+else
+  echo "  [KEEP] Preserved existing ${ASSERTIONS_CFG}"
+fi
 
 echo "==> Configuring agent hooks (preserving existing settings)"
 python3 - "${INSTALL_BIN}" <<'PY'
@@ -132,9 +155,9 @@ else:
     print("  [SKIP] Antigravity (~/.gemini not found)")
 PY
 
-echo "==> Installing login reset LaunchAgent to ${LAUNCH_AGENT}"
+echo "==> Installing login reset LaunchAgent to ${RESET_AGENT}"
 mkdir -p "${HOME}/Library/LaunchAgents"
-cat > "${LAUNCH_AGENT}" <<EOF
+cat > "${RESET_AGENT}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -151,7 +174,55 @@ cat > "${LAUNCH_AGENT}" <<EOF
 </dict>
 </plist>
 EOF
-plutil -lint "${LAUNCH_AGENT}" > /dev/null
+plutil -lint "${RESET_AGENT}" > /dev/null
+
+if [[ "${WITH_MONITOR}" -eq 1 && -f "${MONITOR_SRC}" ]]; then
+  if command -v clang >/dev/null 2>&1; then
+    echo "==> Building native assertion monitor to ${MONITOR_BIN}"
+    clang -O2 -Wall -Wextra -fobjc-arc -framework Foundation -framework IOKit \
+      "${MONITOR_SRC}" -o "${MONITOR_BIN}.tmp"
+    chmod +x "${MONITOR_BIN}.tmp"
+    mv -f "${MONITOR_BIN}.tmp" "${MONITOR_BIN}"
+
+    echo "==> Installing & starting assertion monitor LaunchAgent (${MONITOR_AGENT})"
+    cat > "${MONITOR_AGENT}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.agent-awake-monitor</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${MONITOR_BIN}</string>
+        <string>--config</string>
+        <string>${ASSERTIONS_CFG}</string>
+        <string>--bin</string>
+        <string>${INSTALL_BIN}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Nice</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/agent-awake-monitor.err.log</string>
+</dict>
+</plist>
+EOF
+    plutil -lint "${MONITOR_AGENT}" > /dev/null
+    launchctl bootout "${GUI_DOMAIN}" "${MONITOR_AGENT}" 2>/dev/null || true
+    launchctl bootstrap "${GUI_DOMAIN}" "${MONITOR_AGENT}"
+    echo "  [OK] Assertion monitor running (edit ${ASSERTIONS_CFG} anytime; hot-reloads automatically)"
+  else
+    echo "==> [SKIP] clang not found; skipping native assertion monitor (install Xcode Command Line Tools to enable)"
+  fi
+fi
 
 SUDO_USER_NAME="$(id -un)"
 SUDO_RULE="${SUDO_USER_NAME} ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
@@ -162,6 +233,10 @@ if [[ "${WITH_SUDOERS}" -eq 1 ]]; then
   sudo chmod 0440 /etc/sudoers.d/agent-awake
   sudo visudo -cf /etc/sudoers.d/agent-awake
   echo "  [OK] Lid-closed sleep control enabled!"
+elif sudo -n -l /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1; then
+  echo ""
+  echo "Done! Lid-closed sleep control is already configured."
+  echo ""
 else
   echo ""
   echo "Done! Open-lid keep-awake is active now."
@@ -171,4 +246,6 @@ else
   echo ""
 fi
 
-echo "Verify anytime with: ${INSTALL_BIN} status"
+echo "Verify anytime with:"
+echo "  ${INSTALL_BIN} status"
+echo "  ${INSTALL_BIN} assertions"

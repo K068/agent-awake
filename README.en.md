@@ -2,35 +2,53 @@
 
 [中文](./README.md) · **English**
 
-Keep your MacBook awake (even with the lid closed) **only while Codex, Claude Code, or Antigravity is actively thinking or executing a turn**, then automatically restore normal sleep (and put an already-closed lid to sleep) the moment all active turns finish or are interrupted.
+Keep your MacBook awake (even with the lid closed) **only while Codex, Claude Code, Antigravity, or any configured desktop app / CLI job is actively working**, then automatically restore normal sleep (and put an already-closed lid to sleep) the moment all active work finishes or is interrupted.
 
-> Zero external dependencies (macOS built-in Python 3.9+ only), **zero background daemons when idle**.
+> Zero third-party dependencies (macOS built-in Python 3.9+ and optional Xcode CLT `clang`). The native IOKit assertion monitor uses **~6 MB RAM and ~0% idle CPU**.
 
 ---
 
 ## Why?
 
-1. **`caffeinate` alone doesn't survive lid close**: macOS clamshell sleep overrides `caffeinate` on battery.
-2. **Process-based watchers waste battery**: Watching whether Codex/Claude is open keeps your Mac awake while sitting idle; CPU thresholds miss turns waiting on cloud LLM responses.
-3. **`pmset -a disablesleep 0` doesn't immediately sleep an already-closed lid**: Lid-close sleep in macOS is edge-triggered—clearing `disablesleep` while the lid is already shut leaves the Mac awake until the idle timer expires.
+1. **`caffeinate` and app-level assertions don't survive lid close**: macOS clamshell sleep overrides `NoIdleSleepAssertion` / `PreventUserIdleSystemSleep` on battery.
+2. **Hooks alone are a single point of failure**: If an agent skips a hook (e.g., untrusted hook config, renamed session working directory causing `ENOENT`, or a sub-session without hooks), a hook-only daemon goes blind—and may even force `pmset sleepnow` when another agent finishes.
+3. **`pmset -a disablesleep 0` doesn't sleep an already-closed lid**: Clamshell sleep is edge-triggered—clearing `disablesleep` while the lid is already shut leaves the Mac awake unless explicitly put to sleep.
 
-`agent-awake` hooks directly into native agent lifecycle events across **Codex**, **Claude Code**, and **Antigravity**.
+`agent-awake` unifies **Lifecycle Hooks**, **Configurable IOKit Power-Assertion Escalation**, and **`agent-awake run` Command Wrapping** under one reference-counted, battery-safe state machine.
 
 ---
 
-## Features
+## Three Ways to Integrate Anything
 
-- **Unified across 3 major agents**:
-  - **Codex**: `UserPromptSubmit`, `PostToolUse` (heartbeat), `Stop`, `Interrupt`, `SessionEnd`
-  - **Claude Code**: `UserPromptSubmit`, `PostToolUse` (heartbeat), `Stop`, `Interrupt`, `StopFailure`, `SessionEnd`
-  - **Antigravity**: `PreInvocation` (start + heartbeat), `Stop` (normal completion, user cancel, and errors)
-- **Session reference counting**: Run multiple agents in parallel; sleep is restored only after **all** active turns finish.
-- **True closed-lid sleep recovery**: Checks kernel `AppleClamshellState` and `AppleClamshellCausesSleep`. If the lid is closed and not in external-monitor clamshell mode, waits a **20s grace period** and invokes `pmset sleepnow`.
-- **Failsafe protections**:
-  - **Heartbeat + host PID liveness**: Multi-hour `/goal` runs stay awake via tool/model heartbeats, while crashed/force-quit apps are reaped within 30s (30m default idle heartbeat timeout).
-  - **Battery floor**: Forces immediate sleep recovery when unplugged at **≤ 20%**.
-  - **Boot reset LaunchAgent**: One-shot login reset ensures `SleepDisabled=0` after any crash or reboot.
-  - **Verified PID cleanup**: Checks process command line before sending `SIGTERM` to prevent PID-reuse mistakes.
+### 1. Config-Driven Power-Assertion Escalation (Zero-Code Extensibility)
+
+`agent-awake-monitor` watches macOS power assertions via the public `IOPMCopyAssertionsByProcess` API and hot-reloads `~/.config/agent-awake/assertions.json`. Whenever a matching app holds an idle-sleep assertion, `agent-awake` escalates it to lid-closed keep-awake (`SleepDisabled=1`) and automatically releases it when the assertion drops.
+
+- Ships with built-in rules for **Codex Desktop** (`ChatGPT` `NoIdleSleepAssertion "Electron"`) and **Codex CLI** (`codex` `PreventUserIdleSystemSleep` with `features.prevent_idle_sleep = true`).
+- To add any future app (Claude Desktop, Cursor, downloaders, video renderers, etc.), run `agent-awake assertions` while it is busy and add a rule to `~/.config/agent-awake/assertions.json`—no code changes or recompilation needed.
+
+### 2. Native Agent Lifecycle Hooks
+
+Built-in hook integration for **Codex**, **Claude Code**, and **Antigravity**, plus generic `agent-awake start/touch/stop <name>` support for any custom agent.
+
+### 3. Generic Command Wrapper (`agent-awake run`)
+
+For any long-running CLI job that has neither hooks nor macOS power assertions:
+
+```bash
+agent-awake run --name build -- ./gradlew assembleRelease
+```
+
+---
+
+## Safety & Failsafes
+
+- **Unified reference counting**: Sleep is restored only after **all** hook turns, matched assertions, and wrapped commands finish.
+- **Pre-sleep assertion double-check**: Re-verifies live macOS assertions before clearing `SleepDisabled` or invoking `pmset sleepnow` to prevent race-condition kills.
+- **Self-lockout immunity**: Always ignores `agent-awake`'s own `caffeinate` process.
+- **True closed-lid sleep recovery**: Checks `AppleClamshellState` and real external monitors via `system_profiler SPDisplaysDataType`, then runs `pmset sleepnow` after a 20s grace period.
+- **Battery floor**: Forces immediate sleep recovery when unplugged at **≤ 20%**.
+- **Boot reset LaunchAgent**: Ensures `SleepDisabled=0` after any crash or reboot.
 
 ---
 
@@ -40,22 +58,23 @@ Keep your MacBook awake (even with the lid closed) **only while Codex, Claude Co
 git clone https://github.com/K068/agent-awake.git agent-awake
 cd agent-awake
 
-# Install binary, safely merge hooks, LaunchAgent, and minimal-privilege sudoers rule
+# Install CLI, build native assertion monitor, merge hooks, LaunchAgents, and sudoers
 ./install.sh --with-sudoers
 ```
 
-Or run `./install.sh` without `--with-sudoers` for open-lid keep-awake only (you can add the sudoers rule anytime later).
+Options:
+- `./install.sh` — open-lid keep-awake without sudoers
+- `./install.sh --no-monitor` — hooks-only mode without the native assertion monitor daemon
 
-The sudoers rule is scoped strictly to:
-```
-<user> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
-```
+---
 
 ## CLI
 
 ```bash
-agent-awake status   # Inspect active turns, SleepDisabled, lid state, and battery floor
-agent-awake reset    # Clear all active turns and immediately restore SleepDisabled=0
+agent-awake status                      # Inspect active turns, SleepDisabled, lid, battery, and monitor
+agent-awake assertions                  # List live macOS power assertions and rule matches
+agent-awake run --name job -- <cmd>     # Keep awake while running an arbitrary command
+agent-awake reset                       # Clear all active turns and immediately restore SleepDisabled=0
 ```
 
 ## Uninstall
