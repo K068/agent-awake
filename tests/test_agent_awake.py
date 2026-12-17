@@ -27,6 +27,8 @@ class AgentAwakeTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tmpdir.name) / "state"
         self.env = os.environ.copy()
+        self.env.pop("CMUX_SURFACE_ID", None)
+        self.env.pop("CMUX_WORKSPACE_ID", None)
         self.env["AGENT_AWAKE_STATE_DIR"] = str(self.state_dir)
         self.env["AGENT_AWAKE_DRY_RUN"] = "1"
         self.env["AGENT_AWAKE_TIMEOUT_SEC"] = "1800"
@@ -50,6 +52,28 @@ class AgentAwakeTests(unittest.TestCase):
     def active_files(self) -> list[Path]:
         active = self.state_dir / "active"
         return sorted(active.glob("*.json")) if active.exists() else []
+
+    def test_cmux_panes(self):
+        self.assertNotEqual(self.run_cli("status", "--here").returncode, 0)
+        self.env["CMUX_WORKSPACE_ID"] = "ws"
+        for pane in ("one", "two"):
+            self.env["CMUX_SURFACE_ID"] = pane
+            self.run_cli("start", "codex", payload={})
+        self.assertEqual(len(self.active_files()), 2)
+        result = self.run_cli("status", "--here")
+        self.assertIn("cmux=ws/two", result.stdout, result.stderr)
+        self.assertNotIn("ws/one", result.stdout)
+        self.run_cli("stop", "codex", payload={})
+        self.assertEqual([f.name for f in self.active_files()], ["codex-cmux-one.json"])
+
+    def test_cmux_resume_keeps_agent_identity(self):
+        for pane in ("one", "two"):
+            self.env["CMUX_SURFACE_ID"] = pane
+            self.run_cli("start", "claude", payload={"session_id": "saved"})
+        self.assertEqual(len(self.active_files()), 1)
+        self.assertEqual(json.loads(self.active_files()[0].read_text())["cmux_surface"], "two")
+        self.run_cli("stop", "claude", payload={"session_id": "saved"})
+        self.assertFalse(self.active_files())
 
     def test_parallel_reference_counting(self) -> None:
         r1 = self.run_cli("start", "codex", payload={"session_id": "s1"})
@@ -338,35 +362,72 @@ Kernel Assertions: 0x100=MAGICWAKE
         # Cleaned up after child exit
         self.assertEqual(len(self.active_files()), 0)
 
+    def test_thermal_release_and_log(self):
+        self.run_cli("start", "codex", payload={"session_id":"private-id"})
+        self.assertTrue(self.active_files())
+        self.env["AGENT_AWAKE_MOCK_THERMAL"] = "critical"
+        r = self.run_cli("sync-assertions", payload={"active":[]})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.active_files())
+        self.run_cli("start", "codex", payload={"session_id":"private-id"})
+        self.assertFalse(self.active_files())
+        log = self.run_cli("log").stdout
+        self.assertIn("thermal_critical", log)
+        self.assertIn("release", log)
+        self.assertNotIn("private-id", log)
+
+    def test_error_retry_window(self):
+        mod = load_module()
+        tp = Path(self.tmpdir.name) / "events.jsonl"
+        for agent, event in [("codex", {"type":"event_msg", "payload":{"type":"error"}}),
+                             ("claude", {"type":"assistant", "isApiErrorMessage":True})]:
+            tp.write_text(json.dumps(event))
+            now = time.time()
+            data = dict(agent=agent, updated_at=now, transcript_path=str(tp))
+            self.assertFalse(mod.transcript_shows_stopped(data, now))
+            self.assertTrue(mod.transcript_shows_stopped(data, now + mod.ERROR_STALE_SEC + 1))
+            tp.write_text(json.dumps({"type":"message", "text":"API error"}))
+            self.assertFalse(mod.transcript_shows_stopped(data, now + 300))
+
+    def test_doctor_read_only(self):
+        result = self.run_cli("doctor")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Thermal:", result.stdout)
+        self.assertFalse(self.state_dir.exists())
+
     def test_native_monitor_once_matches_real_iokit_assertion(self) -> None:
         monitor_src = Path(__file__).resolve().parent.parent / "monitor" / "agent-awake-monitor.m"
         if not monitor_src.is_file():
             self.skipTest("monitor source not found")
-        clang = subprocess.run(["which", "clang"], capture_output=True, text=True)
-        if clang.returncode != 0:
-            self.skipTest("clang not available")
+        installed = os.environ.get("AGENT_AWAKE_TEST_MONITOR")
+        if installed:
+            monitor_bin = Path(installed)
+        else:
+            clang = subprocess.run(["which", "clang"], capture_output=True, text=True)
+            if clang.returncode != 0:
+                self.skipTest("clang not available")
 
-        monitor_bin = Path(self.tmpdir.name) / "agent-awake-monitor"
-        build = subprocess.run(
-            [
-                "clang",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fobjc-arc",
-                "-framework",
-                "Foundation",
-                "-framework",
-                "IOKit",
-                str(monitor_src),
-                "-o",
-                str(monitor_bin),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(build.returncode, 0, msg=build.stderr)
+            monitor_bin = Path(self.tmpdir.name) / "agent-awake-monitor"
+            build = subprocess.run(
+                [
+                    "clang",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fobjc-arc",
+                    "-framework",
+                    "Foundation",
+                    "-framework",
+                    "IOKit",
+                    str(monitor_src),
+                    "-o",
+                    str(monitor_bin),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, msg=build.stderr)
 
         token = f"agent-awake-test-{os.getpid()}-{int(time.time())}"
         cfg_path = Path(self.tmpdir.name) / "assertions.json"

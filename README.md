@@ -141,3 +141,21 @@ sudo rm -f /etc/sudoers.d/agent-awake
 ## 协议
 
 [MIT License](./LICENSE)
+
+## cmux 多分屏
+
+在 cmux 中照常启动已配置 Hook 的 Agent。新任务从环境变量读取 CMUX_WORKSPACE_ID 和 CMUX_SURFACE_ID，无需访问 socket 或修改 cmux 配置。优先使用 Agent 会话 ID，缺失时按分屏区分。同一分屏内同类、无 ID 的并发 Hook 仍会共享记录。
+
+- `agent-awake status` 查看全局记录，包括系统电源断言。同一任务可能同时对应 Hook 和断言。
+- `agent-awake status --here` 只列当前分屏的 Hook 和 run 记录。顶部电源信息仍为全局，单独的系统断言无法定位到分屏。
+- 普通长命令用 `agent-awake run --name job -- ./job.sh`。只记录可执行文件名。不要包装整个交互式 shell，否则等待输入时也会保活。
+
+### 诊断与保护
+
+- `agent-awake doctor` 只读检查 Hook 配置、规则、监听服务、进程可见性、免密权限和系统热状态。CHECK 也可能是当前终端权限不足。Hook 配置存在不保证实际触发。
+- `agent-awake log` 查看最近 30 条决策。状态目录下的 decisions.jsonl 达到 256 KiB 后保留一份上期日志。不记录对话内容、命令参数或会话编号。enable 和 release 的 pmset_ok 表示修改系统设置是否成功。
+- Codex 的结构化错误事件和 Claude 的 API 错误标记在末条事件及心跳均静默 120 秒后才触发清理。其他有效任务或断言仍可保持唤醒。
+- 系统热状态达到 critical 或电池供电且电量不高于 20% 时，保护机制会清除保活记录并解除防睡眠。合盖且未检测到外接屏时尝试立即休眠，任务可能暂停。已有 run 任务不会自动重新登记。热状态不可用时继续使用电量保护。
+- 原生监听器接收电源事件。默认配置将补漏扫描设为 8 秒，漏报时可能比原来的 3 秒更晚识别。需要更快响应时可调整 assertions.json 的 poll_interval_sec。
+
+分屏识别只读取终端环境变量。保活不依赖 cmux 进程或 Socket，普通终端也可使用。

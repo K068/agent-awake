@@ -73,6 +73,7 @@ WATCHDOG_INTERVAL = int(os.environ.get("AGENT_AWAKE_WATCHDOG_INTERVAL", "15"))
 HOST_HINTS = {
     "codex": ("codex", "chatgpt"),
     "claude": ("claude",),
+    "hermes": ("hermes",),
     "antigravity": ("language_server", "antigravity", "agy"),
 }
 
@@ -98,6 +99,15 @@ def read_hook_stdin() -> dict:
         return {}
 
 
+def cmux_context() -> dict[str, str]:
+    context = {}
+    for key in ("surface", "workspace"):
+        value = os.environ.get(f"CMUX_{key.upper()}_ID", "")
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            context["cmux_" + key] = value
+    return context if "cmux_surface" in context else {}
+
+
 def extract_session_id(payload: dict) -> tuple[str, bool]:
     """Returns (session_id, has_explicit_id)."""
     for key in ("conversationId", "session_id", "thread_id", "sessionId", "turn_id"):
@@ -106,6 +116,9 @@ def extract_session_id(payload: dict) -> tuple[str, bool]:
             cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(val))[:64]
             if cleaned:
                 return cleaned, True
+    surface = cmux_context().get("cmux_surface")
+    if surface:
+        return "cmux-" + surface, True
     return "default", False
 
 
@@ -196,6 +209,9 @@ def transcript_shows_stopped(data: dict, now: float) -> bool:
         payload = obj.get("payload")
         if obj.get("type") == "event_msg" and isinstance(payload, dict):
             ev = str(payload.get("type", ""))
+            if ev in ("error", "turn_failed", "task_failed"):
+                # Retry streams may end with an error temporarily.
+                return now - max(updated_at, event_ts or 0, mtime or 0) >= ERROR_STALE_SEC
             if ev in ("turn_aborted", "task_complete"):
                 # Give a small 5s window for normal Stop/Interrupt hook to run first
                 if now - (event_ts or updated_at) >= 5.0:
@@ -203,6 +219,8 @@ def transcript_shows_stopped(data: dict, now: float) -> bool:
         return False
 
     if agent == "claude":
+        if obj and obj.get("type") == "assistant" and obj.get("isApiErrorMessage") is True:
+            return now - max(updated_at, event_ts or 0, mtime or 0) >= ERROR_STALE_SEC
         if "interrupted by user" in raw_line.lower():
             return True
         return False
@@ -261,12 +279,13 @@ def find_host_process(agent: str) -> tuple[int | None, str | None]:
     return None, None
 
 
-def pid_matches(pid: int, expected_substr: str) -> bool:
+def pid_matches(pid: int, expected_substr: str, *, allow_unknown: bool = False) -> bool:
     if not pid_alive(pid):
         return False
     info = get_proc_info(pid)
     if not info:
-        return False
+        # Only session pruning tolerates inaccessible ps. Never signal an unverified PID.
+        return allow_unknown
     _, cmdline = info
     return expected_substr.lower() in cmdline.lower()
 
@@ -372,15 +391,17 @@ def trigger_sleep_now() -> None:
     if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
         return
     try:
-        subprocess.run(
+        decision("sleep_requested")
+        result = subprocess.run(
             ["/usr/bin/pmset", "sleepnow"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3,
         )
+        decision("sleep_result", code=result.returncode)
     except Exception:
-        pass
+        decision("sleep_failed")
 
 
 def start_caffeinate() -> None:
@@ -448,10 +469,13 @@ def schedule_closed_lid_sleep() -> None:
         pass
 
 
-def enable_awake() -> None:
+def enable_awake(*, checked=False) -> None:
+    if not checked and blocked():
+        release_for_safety()
+        return
     cancel_sleep_timer()
     start_caffeinate()
-    set_disablesleep(1)
+    decision("enable", pmset_ok=set_disablesleep(1), records=len(list(ACTIVE_DIR.glob("*.json"))))
     start_watchdog()
 
 
@@ -460,7 +484,7 @@ def disable_awake(
     sleep_if_closed: bool = False,
     immediate_sleep: bool = False,
 ) -> None:
-    set_disablesleep(0)
+    decision("release", pmset_ok=set_disablesleep(0), immediate=immediate_sleep)
     kill_verified_pid(CAFFEINATE_PID, "caffeinate")
     if stop_watchdog:
         kill_verified_pid(WATCHDOG_PID, "agent-awake")
@@ -469,6 +493,7 @@ def disable_awake(
             if is_lid_closed() and not has_external_display():
                 trigger_sleep_now()
         else:
+            decision("grace", seconds=SLEEP_GRACE_SEC)
             schedule_closed_lid_sleep()
 
 
@@ -480,12 +505,14 @@ def prune_stale_sessions(now: float) -> list[Path]:
             data = json.loads(f.read_text())
             updated = float(data.get("updated_at", data.get("started_at", 0)))
             if now - updated > TIMEOUT_SEC:
+                decision("timeout", agent=sanitize_id(data.get("agent")))
                 f.unlink(missing_ok=True)
                 continue
             host_pid = data.get("host_pid")
             host_hint = data.get("host_hint") or data.get("host_comm")
             if isinstance(host_pid, int) and host_hint:
-                if not pid_matches(host_pid, str(host_hint)):
+                if not pid_matches(host_pid, str(host_hint), allow_unknown=True):
+                    decision("host_exit", agent=sanitize_id(data.get("agent")))
                     f.unlink(missing_ok=True)
                     continue
             # If monitor stopped sending 60s heartbeats for an assertion entry, re-verify live
@@ -503,9 +530,11 @@ def prune_stale_sessions(now: float) -> list[Path]:
                         )
                         live_assertion_ids = {m["id"] for m in matches}
                     if str(data.get("session", "")) not in live_assertion_ids:
+                        decision("assertion_gone", agent=sanitize_id(data.get("agent")))
                         f.unlink(missing_ok=True)
                         continue
             if transcript_shows_stopped(data, now):
+                decision("transcript_stop", agent=sanitize_id(data.get("agent")))
                 f.unlink(missing_ok=True)
                 continue
             remaining.append(f)
@@ -537,14 +566,97 @@ def get_sleep_disabled() -> str:
     return "unknown"
 
 
+LOG = STATE_DIR / "decisions.jsonl"
+
+
+def decision(event, **details):
+    try:
+        if LOG.exists() and LOG.stat().st_size >= 262144:
+            LOG.replace(LOG.with_suffix(".old"))
+        stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        with LOG.open("a") as stream:
+            stream.write(json.dumps(dict(time=stamp, event=event, action=sys.argv[1] if len(sys.argv)>1 else "unknown", **details)) + "\n")
+    except OSError:
+        pass
+
+
+def thermal_state():
+    if os.environ.get("AGENT_AWAKE_DRY_RUN") == "1":
+        return os.environ.get("AGENT_AWAKE_MOCK_THERMAL", "nominal")
+    try:
+        import ctypes as ct
+        # Access Foundation without a PyObjC dependency or a periodic helper process.
+        ct.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc = ct.CDLL("/usr/lib/libobjc.A.dylib")
+        ptr = ct.c_void_p
+        lookup = ct.CFUNCTYPE(ptr, ct.c_char_p)
+        cls = lookup(("objc_getClass", objc))
+        sel = lookup(("sel_registerName", objc))
+        send = ct.CFUNCTYPE(ptr, ptr, ptr)(("objc_msgSend", objc))
+        integer = ct.CFUNCTYPE(ct.c_long, ptr, ptr)(("objc_msgSend", objc))
+        info = send(cls(b"NSProcessInfo"), sel(b"processInfo"))
+        if info:
+            level = integer(info, sel(b"thermalState"))
+            return {0:"nominal", 1:"fair", 2:"serious", 3:"critical"}.get(level, "unknown")
+    except (ImportError, OSError, AttributeError, ValueError):
+        pass
+    return "unknown"
+
+
+def blocked():
+    battery, pct = get_battery_info()
+    if battery and pct is not None and pct <= MIN_BATT:
+        decision("low_battery", percent=pct)
+        return True
+    if thermal_state() == "critical":
+        decision("thermal_critical")
+        return True
+    return False
+
+
+def release_for_safety(stop_watchdog=True):
+    for f in ACTIVE_DIR.glob("*.json"):
+        f.unlink(missing_ok=True)
+    disable_awake(stop_watchdog=stop_watchdog, sleep_if_closed=True, immediate_sleep=True)
+
+
+def doctor():
+    def probe(*args):
+        try:
+            return subprocess.run(args, capture_output=True, text=True, timeout=2).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    home = Path.home()
+    checks = {"lid sudoers": has_lid_sudoers(), "assertion rules": bool(load_assertion_rules()[0]),
+              "launchd monitor": probe("/bin/launchctl", "print", f"gui/{os.getuid()}/com.local.agent-awake-monitor"),
+              "process inspection": bool(get_proc_info(os.getpid()))}
+    for agent, filename in [("codex", ".codex/hooks.json"), ("claude", ".claude/settings.json"),
+                            ("antigravity", ".gemini/config/hooks.json")]:
+        try:
+            hooks = json.dumps(json.loads((home / filename).read_text()).get("agent-awake" if agent == "antigravity" else "hooks", {}))
+            checks[agent + " hooks"] = all(f"agent-awake {op} {agent}" in hooks for op in ("start", "stop"))
+        except (OSError, ValueError, AttributeError):
+            checks[agent + " hooks"] = False
+    try:
+        config = (home / ".hermes/config.yaml").read_text()
+        checks["hermes hooks"] = all(f"agent-awake {op} hermes" in config for op in ("start", "stop"))
+    except OSError:
+        checks["hermes hooks"] = False
+    for name, ok in checks.items():
+        print(f"[{'OK' if ok else 'CHECK'}] {name}")
+    print(f"Thermal: {thermal_state()} | SleepDisabled: {get_sleep_disabled()} | battery: {get_battery_info()[1]}%")
+
+
 def with_lock(fn):
     ensure_dirs()
     with LOCK_FILE.open("a+") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            return fn()
+            result = fn()
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    return result
 
 
 def cmd_start(agent: str) -> None:
@@ -554,8 +666,9 @@ def cmd_start(agent: str) -> None:
     host_pid, host_hint = find_host_process(agent)
 
     def _run():
-        on_batt, pct = get_battery_info()
-        if on_batt and pct is not None and pct <= MIN_BATT:
+        if blocked():
+            if any(ACTIVE_DIR.glob("*.json")):
+                release_for_safety()
             return
         now = time.time()
         prune_stale_sessions(now)
@@ -585,10 +698,11 @@ def cmd_start(agent: str) -> None:
                     "host_pid": saved_pid,
                     "host_hint": saved_hint,
                     "transcript_path": saved_tp,
+                    **cmux_context(),
                 }
             )
         )
-        enable_awake()
+        enable_awake(checked=True)
 
     with_lock(_run)
 
@@ -606,6 +720,7 @@ def cmd_touch(agent: str) -> None:
         try:
             data = json.loads(session_file.read_text())
             data["updated_at"] = time.time()
+            data.update(cmux_context())
             if transcript_path and not data.get("transcript_path"):
                 data["transcript_path"] = transcript_path
             session_file.write_text(json.dumps(data))
@@ -957,11 +1072,8 @@ def cmd_sync_assertions() -> None:
 
     def _run():
         now = time.time()
-        on_batt, pct = get_battery_info()
-        if on_batt and pct is not None and pct <= MIN_BATT:
-            for f in ACTIVE_DIR.glob("*.json"):
-                f.unlink(missing_ok=True)
-            disable_awake(stop_watchdog=True, sleep_if_closed=True, immediate_sleep=True)
+        if blocked():
+            release_for_safety()
             return
 
         items = active_items
@@ -973,7 +1085,7 @@ def cmd_sync_assertions() -> None:
         removed = write_assertion_sessions_locked(items, now)
         remaining = prune_stale_sessions(now)
         if remaining:
-            enable_awake()
+            enable_awake(checked=True)
         elif removed or get_sleep_disabled() == "1":
             disable_awake(stop_watchdog=True, sleep_if_closed=True, immediate_sleep=False)
 
@@ -1026,8 +1138,9 @@ def cmd_run(argv: list[str]) -> int:
     stop_event = threading.Event()
 
     def _register():
-        on_batt, pct = get_battery_info()
-        if on_batt and pct is not None and pct <= MIN_BATT:
+        if blocked():
+            if any(ACTIVE_DIR.glob("*.json")):
+                release_for_safety()
             return False
         now = time.time()
         prune_stale_sessions(now)
@@ -1041,11 +1154,12 @@ def cmd_run(argv: list[str]) -> int:
                     "updated_at": now,
                     "host_pid": os.getpid(),
                     "host_hint": "agent-awake",
-                    "command": " ".join(cmd)[:200],
+                    "command": Path(cmd[0]).name[:200],
+                    **cmux_context(),
                 }
             )
         )
-        enable_awake()
+        enable_awake(checked=True)
         return True
 
     def _heartbeat_loop():
@@ -1124,11 +1238,8 @@ def cmd_watchdog() -> None:
 
         def _check():
             nonlocal should_exit
-            on_batt, pct = get_battery_info()
-            if on_batt and pct is not None and pct <= MIN_BATT:
-                for f in ACTIVE_DIR.glob("*.json"):
-                    f.unlink(missing_ok=True)
-                disable_awake(stop_watchdog=False, sleep_if_closed=True, immediate_sleep=True)
+            if blocked():
+                release_for_safety(stop_watchdog=False)
                 WATCHDOG_PID.unlink(missing_ok=True)
                 should_exit = True
                 return
@@ -1159,14 +1270,21 @@ def cmd_sleep_if_closed() -> None:
             enable_awake()
             return
         if get_sleep_disabled() != "0":
-            return
-        if is_lid_closed() and not has_external_display():
+            decision("skip_sleep_disabled_or_unknown")
+        elif not is_lid_closed():
+            decision("skip_lid_open")
+        elif has_external_display():
+            decision("skip_display")
+        else:
             trigger_sleep_now()
 
     with_lock(_check)
 
 
-def cmd_status() -> None:
+def cmd_status(here: bool = False) -> None:
+    surface = cmux_context().get("cmux_surface") if here else None
+    if here and not surface:
+        sys.exit("status --here requires CMUX_SURFACE_ID")
     def _run():
         now = time.time()
         remaining = prune_stale_sessions(now)
@@ -1189,6 +1307,16 @@ def cmd_status() -> None:
         print(f"Watchdog      : {'running' if read_verified_pid(WATCHDOG_PID, 'agent-awake') else 'stopped'}")
         mon_txt = f"running (pid={mon_pid})" if mon_pid else "stopped"
         print(f"Monitor       : {mon_txt} ({len(rules)}/{total_rules} assertion rules)")
+        if surface:
+            print(f"cmux surface  : {surface} (global power state above)")
+            local = []
+            for path in remaining:
+                try:
+                    if json.loads(path.read_text()).get("cmux_surface") == surface:
+                        local.append(path)
+                except (OSError, ValueError):
+                    continue
+            remaining = local
         print(f"Active turns  : {len(remaining)}")
         for f in sorted(remaining):
             try:
@@ -1197,6 +1325,8 @@ def cmd_status() -> None:
                 idle = int(now - float(d.get("updated_at", now)))
                 hpid = d.get("host_pid")
                 hinfo = f", pid={hpid}" if hpid else ""
+                if d.get("cmux_surface"):
+                    hinfo += f", cmux={d.get('cmux_workspace', '?')}/{d['cmux_surface']}"
                 if d.get("source") == "assertion":
                     aname = d.get("assertion_name", "")
                     proc = d.get("host_hint", "")
@@ -1237,7 +1367,7 @@ def main() -> None:
     if len(sys.argv) < 2:
         print(
             "Usage: agent-awake <start|touch|stop> <agent> | sync-assertions | assertions | "
-            "run [--name <label>] -- <cmd> | status | reset"
+            "run [--name <label>] -- <cmd> | status [--here] | doctor | log | reset"
         )
         sys.exit(0)
 
@@ -1265,7 +1395,13 @@ def main() -> None:
         elif action == "_sleep_if_closed":
             cmd_sleep_if_closed()
         elif action == "status":
-            cmd_status()
+            cmd_status(here=agent == "--here")
+        elif action == "doctor":
+            doctor()
+        elif action == "log":
+            if LOG.exists():
+                for line in LOG.read_text().splitlines()[-30:]:
+                    print(line)
         elif action == "reset":
             cmd_reset()
         else:
@@ -1277,6 +1413,8 @@ def main() -> None:
         # Never block or crash an agent hook.
         if action in ("start", "touch", "stop"):
             emit_hook_output(action, agent)
+        else:
+            raise
 
 
 if __name__ == "__main__":

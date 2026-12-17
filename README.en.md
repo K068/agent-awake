@@ -87,3 +87,11 @@ sudo rm -f /etc/sudoers.d/agent-awake
 ## License
 
 [MIT](./LICENSE)
+
+## cmux
+
+Start hook-enabled agents normally. New hooks and wrapped commands inherit CMUX_WORKSPACE_ID and CMUX_SURFACE_ID without socket access. Agent session IDs take precedence. Anonymous hooks for the same agent share one record per surface. Use `agent-awake status --here` for that surface or `agent-awake status` for all records. Power readings are global. System assertions cannot be attributed to a pane. For batch jobs use `agent-awake run --name job -- ./job.sh`; only the executable name is recorded.
+
+### Diagnostics and safeguards
+
+Use `agent-awake doctor` for read-only checks and `agent-awake log` for the latest 30 decisions (256 KiB plus one rotated file). CHECK may indicate sandbox restrictions. Structured Codex errors and Claude API errors expire after 120 seconds of silence. Critical macOS thermal pressure or battery power at 20% or lower releases holds and can suspend closed-lid jobs without an external display. Wrapped jobs do not automatically re-register. Power notifications are backed by an 8-second fallback scan in the default configuration.

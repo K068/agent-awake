@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "poll_interval_sec": 3,
+  "poll_interval_sec": 8,
   "rules": [
     {
       "id": "codex-desktop",
