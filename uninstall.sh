@@ -75,6 +75,7 @@ if agy_hooks.exists():
 PY
 
 rm -f "${INSTALL_BIN}" "${MONITOR_BIN}" "${RESET_AGENT}" "${MONITOR_AGENT}"
+rm -f "${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}/extensions/agent-awake.ts"
 rm -rf "${STATE_DIR}"
 
 echo "==> Uninstalled agent-awake."

@@ -29,7 +29,7 @@ Keep your MacBook awake (even with the lid closed) **only while Codex, Claude Co
 
 ### 2. Native Agent Lifecycle Hooks
 
-Built-in hook integration for **Codex**, **Claude Code**, and **Antigravity**, plus generic `agent-awake start/touch/stop <name>` support for any custom agent.
+Built-in integration for **Codex**, **Claude Code**, **Antigravity**, and **Pi** (`~/.pi/agent/extensions/agent-awake.ts`), plus generic `agent-awake start/touch/stop <name>` support for any custom agent.
 
 ### 3. Generic Command Wrapper (`agent-awake run`)
 

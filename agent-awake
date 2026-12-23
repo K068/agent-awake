@@ -75,7 +75,16 @@ HOST_HINTS = {
     "claude": ("claude",),
     "hermes": ("hermes",),
     "antigravity": ("language_server", "antigravity", "agy"),
+    "pi": ("pi",),
 }
+
+
+def _hint_matches(hint: str, cmdline: str) -> bool:
+    h = hint.lower()
+    low = cmdline.lower()
+    if len(h) <= 2:
+        return re.search(rf"(?:^|[\s/]){re.escape(h)}(?:$|[\s])", low) is not None
+    return h in low
 
 
 def ensure_dirs() -> None:
@@ -273,7 +282,7 @@ def find_host_process(agent: str) -> tuple[int | None, str | None]:
         low = cmdline.lower()
         if "agent-awake" not in low:
             for hint in hints:
-                if hint in low:
+                if _hint_matches(hint, cmdline):
                     return pid, hint
         pid = ppid
     return None, None
@@ -287,7 +296,7 @@ def pid_matches(pid: int, expected_substr: str, *, allow_unknown: bool = False) 
         # Only session pruning tolerates inaccessible ps. Never signal an unverified PID.
         return allow_unknown
     _, cmdline = info
-    return expected_substr.lower() in cmdline.lower()
+    return _hint_matches(expected_substr, cmdline)
 
 
 def read_verified_pid(path: Path, expected_substr: str) -> int | None:

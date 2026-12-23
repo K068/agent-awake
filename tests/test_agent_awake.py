@@ -503,6 +503,26 @@ sys.stdin.read()
         self.assertEqual(res_after.returncode, 0)
         self.assertEqual(json.loads(res_after.stdout)["active"], [])
 
+    def test_pi_host_hint_word_boundary_and_lifecycle(self) -> None:
+        mod = load_module()
+        self.assertTrue(mod._hint_matches("pi", "pi"))
+        self.assertTrue(mod._hint_matches("pi", "/Users/mac/.local/bin/pi -e cmux-session.ts"))
+        self.assertTrue(mod._hint_matches("pi", "pi --session foo.jsonl"))
+        self.assertFalse(mod._hint_matches("pi", "/Applications/magpie.app/Contents/MacOS/magpie"))
+        self.assertFalse(mod._hint_matches("pi", "copilot --serve"))
+        self.assertFalse(mod._hint_matches("pi", "/usr/bin/python3 pipe.py"))
+
+        r1 = self.run_cli("start", "pi", payload={"session_id": "pi-s1", "transcript_path": "/tmp/pi-s1.jsonl"})
+        self.assertEqual(r1.returncode, 0)
+        self.assertEqual(r1.stdout, "")
+        self.assertEqual([f.name for f in self.active_files()], ["pi-pi-s1.json"])
+
+        r2 = self.run_cli("touch", "pi", payload={"session_id": "pi-s1"})
+        self.assertEqual(r2.returncode, 0)
+        r3 = self.run_cli("stop", "pi", payload={"session_id": "pi-s1"})
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(self.active_files(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

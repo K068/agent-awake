@@ -155,6 +155,17 @@ else:
     print("  [SKIP] Antigravity (~/.gemini not found)")
 PY
 
+PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
+PI_EXT_SRC="${SCRIPT_DIR}/integrations/pi/agent-awake.ts"
+if [[ -d "${PI_AGENT_DIR}" && -f "${PI_EXT_SRC}" ]]; then
+  mkdir -p "${PI_AGENT_DIR}/extensions"
+  cp "${PI_EXT_SRC}" "${PI_AGENT_DIR}/extensions/agent-awake.ts.tmp"
+  mv -f "${PI_AGENT_DIR}/extensions/agent-awake.ts.tmp" "${PI_AGENT_DIR}/extensions/agent-awake.ts"
+  echo "  [OK] Pi extension -> ${PI_AGENT_DIR}/extensions/agent-awake.ts"
+else
+  echo "  [SKIP] Pi (${PI_AGENT_DIR} not found)"
+fi
+
 echo "==> Installing login reset LaunchAgent to ${RESET_AGENT}"
 mkdir -p "${HOME}/Library/LaunchAgents"
 cat > "${RESET_AGENT}" <<EOF

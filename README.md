@@ -44,11 +44,12 @@
 
 ### 2. Agent 原生生命周期 Hook
 
-开箱即用支持 **Codex**、**Claude Code**、**Antigravity**，也支持任意自定义名称的 Agent（`agent-awake start/touch/stop <name>`）：
+开箱即用支持 **Codex**、**Claude Code**、**Antigravity**、**Pi**，也支持任意自定义名称的 Agent（`agent-awake start/touch/stop <name>`）：
 
 - Codex：`UserPromptSubmit` → `PostToolUse`（心跳）→ `Stop` / `Interrupt` / `SessionEnd`
 - Claude Code：`UserPromptSubmit` → `PostToolUse`（心跳）→ `Stop` / `Interrupt` / `StopFailure` / `SessionEnd`
 - Antigravity：`PreInvocation`（开始+心跳）→ `Stop`（含正常结束、用户取消与报错）
+- Pi（`~/.pi/agent/extensions/agent-awake.ts`）：`before_agent_start` / `agent_start` → `turn_start` / `tool_execution_end` / `turn_end` / `session_*compact`（心跳）→ `agent_settled` / `session_shutdown`
 
 ### 3. 通用命令行包装：`agent-awake run`
 
