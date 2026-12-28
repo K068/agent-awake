@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_BIN="${HOME}/.local/bin/agent-awake"
 MONITOR_BIN="${HOME}/.local/bin/agent-awake-monitor"
 MONITOR_SRC="${SCRIPT_DIR}/monitor/agent-awake-monitor.m"
+PREBUILT_MONITOR="${SCRIPT_DIR}/bin/agent-awake-monitor"
 CONFIG_DIR="${HOME}/.config/agent-awake"
 ASSERTIONS_CFG="${CONFIG_DIR}/assertions.json"
 DEFAULT_ASSERTIONS_CFG="${SCRIPT_DIR}/assertions.default.json"
@@ -187,14 +188,31 @@ cat > "${RESET_AGENT}" <<EOF
 EOF
 plutil -lint "${RESET_AGENT}" > /dev/null
 
-if [[ "${WITH_MONITOR}" -eq 1 && -f "${MONITOR_SRC}" ]]; then
-  if command -v clang >/dev/null 2>&1; then
+if [[ "${WITH_MONITOR}" -eq 1 ]]; then
+  MONITOR_INSTALLED=0
+  if [[ -f "${MONITOR_SRC}" ]] && xcode-select -p >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1; then
     echo "==> Building native assertion monitor to ${MONITOR_BIN}"
-    clang -O2 -Wall -Wextra -fobjc-arc -framework Foundation -framework IOKit \
-      "${MONITOR_SRC}" -o "${MONITOR_BIN}.tmp"
-    chmod +x "${MONITOR_BIN}.tmp"
-    mv -f "${MONITOR_BIN}.tmp" "${MONITOR_BIN}"
+    if clang -O2 -Wall -Wextra -fobjc-arc -framework Foundation -framework IOKit \
+      "${MONITOR_SRC}" -o "${MONITOR_BIN}.tmp"; then
+      chmod +x "${MONITOR_BIN}.tmp"
+      mv -f "${MONITOR_BIN}.tmp" "${MONITOR_BIN}"
+      MONITOR_INSTALLED=1
+    else
+      rm -f "${MONITOR_BIN}.tmp"
+      echo "  [WARN] Local clang build failed; checking for prebuilt binary..."
+    fi
+  fi
 
+  if [[ "${MONITOR_INSTALLED}" -eq 0 && -f "${PREBUILT_MONITOR}" ]]; then
+    echo "==> Installing prebuilt universal assertion monitor to ${MONITOR_BIN}"
+    cp "${PREBUILT_MONITOR}" "${MONITOR_BIN}.tmp"
+    chmod +x "${MONITOR_BIN}.tmp"
+    xattr -d com.apple.quarantine "${MONITOR_BIN}.tmp" 2>/dev/null || true
+    mv -f "${MONITOR_BIN}.tmp" "${MONITOR_BIN}"
+    MONITOR_INSTALLED=1
+  fi
+
+  if [[ "${MONITOR_INSTALLED}" -eq 1 ]]; then
     echo "==> Installing & starting assertion monitor LaunchAgent (${MONITOR_AGENT})"
     cat > "${MONITOR_AGENT}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -228,10 +246,15 @@ if [[ "${WITH_MONITOR}" -eq 1 && -f "${MONITOR_SRC}" ]]; then
 EOF
     plutil -lint "${MONITOR_AGENT}" > /dev/null
     launchctl bootout "${GUI_DOMAIN}" "${MONITOR_AGENT}" 2>/dev/null || true
-    launchctl bootstrap "${GUI_DOMAIN}" "${MONITOR_AGENT}"
-    echo "  [OK] Assertion monitor running (edit ${ASSERTIONS_CFG} anytime; hot-reloads automatically)"
+    if launchctl bootstrap "${GUI_DOMAIN}" "${MONITOR_AGENT}" 2>/dev/null; then
+      echo "  [OK] Assertion monitor running (edit ${ASSERTIONS_CFG} anytime; hot-reloads automatically)"
+    else
+      echo "  [WARN] Could not start LaunchAgent in current session (e.g. non-GUI SSH). It will start on next macOS login."
+    fi
   else
-    echo "==> [SKIP] clang not found; skipping native assertion monitor (install Xcode Command Line Tools to enable)"
+    echo "==> [SKIP] Xcode Command Line Tools not installed and no prebuilt binary found."
+    echo "    Hooks mode is active. To enable the native assertion monitor, install CLT (xcode-select --install)"
+    echo "    or download a prebuilt Release tarball from GitHub."
   fi
 fi
 
@@ -257,6 +280,16 @@ else
   echo ""
 fi
 
+case ":${PATH}:" in
+  *":${HOME}/.local/bin:"*) ;;
+  *)
+    echo "NOTE: ${HOME}/.local/bin is not in your PATH yet. Add it with:"
+    echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+    echo ""
+    ;;
+esac
+
 echo "Verify anytime with:"
 echo "  ${INSTALL_BIN} status"
 echo "  ${INSTALL_BIN} assertions"
+echo "  ${INSTALL_BIN} doctor"

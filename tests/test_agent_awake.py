@@ -506,7 +506,7 @@ sys.stdin.read()
     def test_pi_host_hint_word_boundary_and_lifecycle(self) -> None:
         mod = load_module()
         self.assertTrue(mod._hint_matches("pi", "pi"))
-        self.assertTrue(mod._hint_matches("pi", "/Users/mac/.local/bin/pi -e cmux-session.ts"))
+        self.assertTrue(mod._hint_matches("pi", "/Users/demo/.local/bin/pi -e cmux-session.ts"))
         self.assertTrue(mod._hint_matches("pi", "pi --session foo.jsonl"))
         self.assertFalse(mod._hint_matches("pi", "/Applications/magpie.app/Contents/MacOS/magpie"))
         self.assertFalse(mod._hint_matches("pi", "copilot --serve"))
@@ -522,6 +522,20 @@ sys.stdin.read()
         r3 = self.run_cli("stop", "pi", payload={"session_id": "pi-s1"})
         self.assertEqual(r3.returncode, 0)
         self.assertEqual(self.active_files(), [])
+
+    def test_lid_closed_requests_display_sleep_only_when_active(self) -> None:
+        log_path = self.state_dir / "decisions.jsonl"
+        # Idle -> must not request display sleep
+        r0 = self.run_cli("_lid_closed")
+        self.assertEqual(r0.returncode, 0)
+        if log_path.exists():
+            self.assertNotIn("display_sleep_requested", log_path.read_text())
+
+        # Active turn -> must request display sleep (dry run logs display_sleep_requested)
+        self.run_cli("start", "pi", payload={"session_id": "pi-lid"})
+        r1 = self.run_cli("_lid_closed")
+        self.assertEqual(r1.returncode, 0)
+        self.assertIn("display_sleep_requested", log_path.read_text())
 
 
 if __name__ == "__main__":

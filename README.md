@@ -68,6 +68,7 @@ agent-awake run --name build -- ./gradlew assembleRelease
 - **多来源统一引用计数**：Hook 会话、系统断言规则、`run` 命令并行运行时，等**全部结束**才恢复休眠。
 - **防误杀双保险**：释放 `SleepDisabled=0` 或触发 `pmset sleepnow` 前，会再次实时核查 `assertions.json` 规则，杜绝竞态窗口误睡。
 - **绝不自锁**：强制忽略 `agent-awake` 自己启动的 `caffeinate` 进程。
+- **合盖保活自动熄屏**：保活期间检测到合盖（`AppleClamshellState` 从开→合）且未外接显示器时，自动触发 `pmset displaysleepnow` 仅关闭屏幕背光，Agent 继续运行更省电（不影响接外接屏的合盖模式）。
 - **合盖真正自动休眠**：全部任务结束后改回 `disablesleep 0`；若检测到确实合盖且未外接显示器（通过 `system_profiler SPDisplaysDataType` 判断真实外接屏），等待 **20 秒宽限期**无新任务后自动触发 `pmset sleepnow`。
 - **多层熔断**：
   - **Transcript 看门狗 + 宿主 PID 存活检测**：App 崩溃或手动取消漏触发 Stop Hook 时秒级回收，无心跳默认 **30 分钟**自动释放。
@@ -77,6 +78,18 @@ agent-awake run --name build -- ./gradlew assembleRelease
 ---
 
 ## 快速安装（macOS）
+
+### 方式一：下载 Release 预编译包（免编译，适合未装 Xcode CLT 的 Mac）
+
+从 [GitHub Releases](https://github.com/K068/agent-awake/releases/latest) 下载 `agent-awake-*-macos-universal.tar.gz`（内置 `arm64 + x86_64` 通用二进制），解压后执行：
+
+```bash
+tar -xzf agent-awake-*-macos-universal.tar.gz
+cd agent-awake-*
+./install.sh --with-sudoers
+```
+
+### 方式二：从源码安装
 
 ```bash
 git clone https://github.com/K068/agent-awake.git agent-awake

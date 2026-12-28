@@ -12,6 +12,8 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitKeys.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <libproc.h>
 #include <notify.h>
@@ -22,6 +24,7 @@
 static const int kDefaultPollIntervalSec = 3;
 static const int kHeartbeatIntervalSec = 60;
 static const int kDebounceMs = 150;
+static const int kLidDebounceMs = 300;
 
 static NSArray<NSString *> *kDefaultSleepAssertionTypes = nil;
 
@@ -41,7 +44,13 @@ static NSTimeInterval gLastSyncTime = 0;
 
 static dispatch_source_t gPollTimer = nil;
 static dispatch_source_t gDebounceTimer = nil;
+static dispatch_source_t gLidDebounceTimer = nil;
 static int gNotifyToken = NOTIFY_TOKEN_INVALID;
+static IONotificationPortRef gLidNotifyPort = NULL;
+static io_service_t gRootDomain = IO_OBJECT_NULL;
+static io_object_t gRootInterest = IO_OBJECT_NULL;
+static BOOL gLidStateInitialized = NO;
+static int gLastLidClosed = 0;
 
 static NSString *expandTilde(NSString *path) {
     if (!path || path.length == 0) return path;
@@ -388,38 +397,36 @@ static NSString *buildStateKey(NSArray<NSDictionary *> *matches) {
     return [parts componentsJoinedByString:@","];
 }
 
-static void invokeSyncAssertions(NSArray<NSDictionary *> *matches) {
-    NSDictionary *payload = @{@"active": matches};
-    NSError *err = nil;
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
-    if (err || !jsonData) return;
-
+static void invokeAgentAwake(NSString *action, NSData *jsonData) {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:gAgentAwakeBin];
-    task.arguments = @[@"sync-assertions"];
+    task.arguments = @[action];
 
-    NSPipe *inPipe = [NSPipe pipe];
-    task.standardInput = inPipe;
+    NSPipe *inPipe = jsonData ? [NSPipe pipe] : nil;
+    task.standardInput = inPipe ? (id)inPipe : [NSFileHandle fileHandleWithNullDevice];
     task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
 
     NSError *launchErr = nil;
     if (![task launchAndReturnError:&launchErr]) {
-        fprintf(stderr, "agent-awake-monitor: failed to launch %s: %s\n",
+        fprintf(stderr, "agent-awake-monitor: failed to launch %s %s: %s\n",
                 gAgentAwakeBin.UTF8String,
+                action.UTF8String,
                 launchErr.localizedDescription.UTF8String);
         return;
     }
 
-    @try {
-        [inPipe.fileHandleForWriting writeData:jsonData];
-        [inPipe.fileHandleForWriting closeFile];
-    } @catch (NSException *ex) {
-        // Ignore broken pipe if child exited early
+    if (inPipe && jsonData) {
+        @try {
+            [inPipe.fileHandleForWriting writeData:jsonData];
+            [inPipe.fileHandleForWriting closeFile];
+        } @catch (NSException *ex) {
+            // Ignore broken pipe if child exited early
+        }
     }
 
-    // Bounded wait (up to 5s) so monitor never hangs on a wedged child
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+    // Bounded wait (up to 7s) so monitor never hangs on a wedged child
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:7.0];
     while (task.isRunning && [deadline timeIntervalSinceNow] > 0) {
         usleep(20000);
     }
@@ -428,8 +435,105 @@ static void invokeSyncAssertions(NSArray<NSDictionary *> *matches) {
     }
 }
 
+static void invokeSyncAssertions(NSArray<NSDictionary *> *matches) {
+    NSDictionary *payload = @{@"active": matches};
+    NSError *err = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
+    if (err || !jsonData) return;
+    invokeAgentAwake(@"sync-assertions", jsonData);
+}
+
+static int readLidClosedState(void) {
+    io_service_t service = gRootDomain;
+    BOOL releaseAfter = NO;
+    if (service == IO_OBJECT_NULL) {
+        service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
+        if (service == IO_OBJECT_NULL) return -1;
+        releaseAfter = YES;
+    }
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(
+        service,
+        CFSTR("AppleClamshellState"),
+        kCFAllocatorDefault,
+        0
+    );
+    if (releaseAfter) {
+        IOObjectRelease(service);
+    }
+    if (!prop) return -1;
+    int result = -1;
+    if (CFGetTypeID(prop) == CFBooleanGetTypeID()) {
+        result = CFBooleanGetValue((CFBooleanRef)prop) ? 1 : 0;
+    }
+    CFRelease(prop);
+    return result;
+}
+
+static BOOL hasAnyActiveTurnFile(void) {
+    NSString *activeDir = [gStateDir stringByAppendingPathComponent:@"active"];
+    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:activeDir error:nil];
+    for (NSString *fn in files) {
+        if ([fn hasSuffix:@".json"]) return YES;
+    }
+    return NO;
+}
+
+static void checkLidTransition(void) {
+    int closed = readLidClosedState();
+    if (closed < 0) return;
+    if (!gLidStateInitialized) {
+        gLastLidClosed = closed;
+        gLidStateInitialized = YES;
+        return;
+    }
+    if (gLastLidClosed == 0 && closed == 1) {
+        gLastLidClosed = 1;
+        if (hasAnyActiveTurnFile()) {
+            invokeAgentAwake(@"_lid_closed", nil);
+        }
+    } else if (closed == 0) {
+        gLastLidClosed = 0;
+    }
+}
+
+static void scheduleDebouncedLidCheck(dispatch_queue_t queue) {
+    if (gLidDebounceTimer) {
+        dispatch_source_set_timer(
+            gLidDebounceTimer,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)kLidDebounceMs * NSEC_PER_MSEC),
+            DISPATCH_TIME_FOREVER,
+            50 * NSEC_PER_MSEC
+        );
+        return;
+    }
+    gLidDebounceTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_event_handler(gLidDebounceTimer, ^{
+        @autoreleasepool {
+            checkLidTransition();
+        }
+    });
+    dispatch_source_set_timer(
+        gLidDebounceTimer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)kLidDebounceMs * NSEC_PER_MSEC),
+        DISPATCH_TIME_FOREVER,
+        50 * NSEC_PER_MSEC
+    );
+    dispatch_resume(gLidDebounceTimer);
+}
+
+static void rootDomainInterestCallback(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
+    (void)service;
+    (void)messageType;
+    (void)messageArgument;
+    dispatch_queue_t queue = (__bridge dispatch_queue_t)refcon;
+    if (queue) {
+        scheduleDebouncedLidCheck(queue);
+    }
+}
+
 static void tick(BOOL forceSync) {
     @autoreleasepool {
+        checkLidTransition();
         NSArray<NSDictionary *> *matches = scanActiveMatches();
         NSString *key = buildStateKey(matches);
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -545,6 +649,18 @@ int main(int argc, const char *argv[]) {
             if (gNotifyToken != NOTIFY_TOKEN_INVALID) {
                 notify_cancel(gNotifyToken);
             }
+            if (gRootInterest != IO_OBJECT_NULL) {
+                IOObjectRelease(gRootInterest);
+                gRootInterest = IO_OBJECT_NULL;
+            }
+            if (gRootDomain != IO_OBJECT_NULL) {
+                IOObjectRelease(gRootDomain);
+                gRootDomain = IO_OBJECT_NULL;
+            }
+            if (gLidNotifyPort != NULL) {
+                IONotificationPortDestroy(gLidNotifyPort);
+                gLidNotifyPort = NULL;
+            }
             exit(0);
         };
         dispatch_source_set_event_handler(sigTerm, shutdownBlock);
@@ -552,9 +668,27 @@ int main(int argc, const char *argv[]) {
         dispatch_resume(sigTerm);
         dispatch_resume(sigInt);
 
-        // Initial scan on startup: sync if any rules are active OR stale assertion-*.json exists
+        // Observe IOPMrootDomain for instant lid-close transitions
+        gRootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
+        if (gRootDomain != IO_OBJECT_NULL) {
+            gLidNotifyPort = IONotificationPortCreate(kIOMainPortDefault);
+            if (gLidNotifyPort != NULL) {
+                IONotificationPortSetDispatchQueue(gLidNotifyPort, queue);
+                IOServiceAddInterestNotification(
+                    gLidNotifyPort,
+                    gRootDomain,
+                    kIOGeneralInterest,
+                    rootDomainInterestCallback,
+                    (__bridge void *)queue,
+                    &gRootInterest
+                );
+            }
+        }
+
+        // Initial scan on startup: record lid state and sync assertions if active or stale
         dispatch_async(queue, ^{
             @autoreleasepool {
+                checkLidTransition();
                 NSArray<NSDictionary *> *initial = scanActiveMatches();
                 gLastSyncedKey = buildStateKey(initial);
                 gLastSyncTime = [NSDate timeIntervalSinceReferenceDate];

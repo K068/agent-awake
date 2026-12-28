@@ -46,6 +46,7 @@ agent-awake run --name build -- ./gradlew assembleRelease
 - **Unified reference counting**: Sleep is restored only after **all** hook turns, matched assertions, and wrapped commands finish.
 - **Pre-sleep assertion double-check**: Re-verifies live macOS assertions before clearing `SleepDisabled` or invoking `pmset sleepnow` to prevent race-condition kills.
 - **Self-lockout immunity**: Always ignores `agent-awake`'s own `caffeinate` process.
+- **Instant display off on lid close while awake**: When the lid transitions from open to closed with no external monitor attached and keep-awake is active, triggers `pmset displaysleepnow` to turn off the backlight while agents keep running (leaving external-display clamshell mode untouched).
 - **True closed-lid sleep recovery**: Checks `AppleClamshellState` and real external monitors via `system_profiler SPDisplaysDataType`, then runs `pmset sleepnow` after a 20s grace period.
 - **Battery floor**: Forces immediate sleep recovery when unplugged at **≤ 20%**.
 - **Boot reset LaunchAgent**: Ensures `SleepDisabled=0` after any crash or reboot.
@@ -53,6 +54,18 @@ agent-awake run --name build -- ./gradlew assembleRelease
 ---
 
 ## Install (macOS)
+
+### Option 1: Prebuilt Release Tarball (No Xcode CLT Required)
+
+Download `agent-awake-*-macos-universal.tar.gz` (includes a universal `arm64 + x86_64` native monitor binary) from [GitHub Releases](https://github.com/K068/agent-awake/releases/latest):
+
+```bash
+tar -xzf agent-awake-*-macos-universal.tar.gz
+cd agent-awake-*
+./install.sh --with-sudoers
+```
+
+### Option 2: From Source
 
 ```bash
 git clone https://github.com/K068/agent-awake.git agent-awake
